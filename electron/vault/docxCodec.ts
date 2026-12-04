@@ -120,7 +120,12 @@ function parseTableAlignments(sepLine: string): Array<(typeof AlignmentType)[key
   });
 }
 
-function tryBuildImageParagraph(rawSrc: string, vaultRootPath?: string): Paragraph | null {
+function tryBuildImageParagraph(
+  rawSrc: string,
+  vaultRootPath?: string,
+  widthPct = 80,
+  align: 'left' | 'center' | 'right' | 'full' = 'left'
+): Paragraph | null {
   if (!vaultRootPath) return null;
   const clean = rawSrc.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
   const abs = path.resolve(vaultRootPath, clean);
@@ -128,15 +133,25 @@ function tryBuildImageParagraph(rawSrc: string, vaultRootPath?: string): Paragra
 
   const ext = path.extname(abs).toLowerCase().replace('.', '');
   const type = ext === 'jpg' || ext === 'jpeg' ? 'jpg' : ext === 'gif' ? 'gif' : ext === 'bmp' ? 'bmp' : 'png';
+  const targetW = Math.max(120, Math.round((560 * Math.max(20, Math.min(100, widthPct))) / 100));
+  const targetH = Math.round(targetW * 0.45);
+  const docxAlign =
+    align === 'center' || align === 'full'
+      ? AlignmentType.CENTER
+      : align === 'right'
+        ? AlignmentType.RIGHT
+        : AlignmentType.LEFT;
+
   try {
     const data = fs.readFileSync(abs);
     return new Paragraph({
+      alignment: docxAlign,
       spacing: { before: 120, after: 120 },
       children: [
         new ImageRun({
           data,
           type,
-          transformation: { width: 460, height: 190 },
+          transformation: { width: targetW, height: targetH },
         }),
       ],
     });
@@ -272,14 +287,24 @@ export async function markdownToDocxBuffer(markdownText: string, vaultRootPath?:
       continue;
     }
 
-    // Inline image
+    // Inline image (honors ![alt|w=...|align=...](path))
     const imgMatch = /^!\[([^\]]*)\]\(([^)]+)\)$/.exec(trimmed);
     if (imgMatch) {
-      const imgPara = tryBuildImageParagraph(imgMatch[2], vaultRootPath);
+      const metaParts = imgMatch[1].split('|');
+      let widthPct = 80;
+      let align: 'left' | 'center' | 'right' | 'full' = 'left';
+      for (let m = 1; m < metaParts.length; m++) {
+        const tok = metaParts[m].trim().toLowerCase();
+        const wm = /^(?:w=)?(\d{2,3})%?$/.exec(tok);
+        if (wm) widthPct = Number(wm[1]);
+        const am = /^align=(left|center|right|full)$/.exec(tok);
+        if (am) align = am[1] as 'left' | 'center' | 'right' | 'full';
+      }
+      const imgPara = tryBuildImageParagraph(imgMatch[2], vaultRootPath, widthPct, align);
       if (imgPara) {
         children.push(imgPara);
       } else {
-        children.push(new Paragraph({ children: [new TextRun({ text: `[Image: ${imgMatch[1] || imgMatch[2]}]` })] }));
+        children.push(new Paragraph({ children: [new TextRun({ text: `[Image: ${metaParts[0] || imgMatch[2]}]` })] }));
       }
       i++;
       continue;

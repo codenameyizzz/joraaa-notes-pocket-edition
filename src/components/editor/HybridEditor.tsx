@@ -15,7 +15,7 @@ import { markdown } from '@codemirror/lang-markdown';
 import { NoteDocument, NoteMeta } from '../../../shared/types';
 import { PixelIcon } from '../icons/PixelIcon';
 import { TableBuilderModal } from '../modals/TableBuilderModal';
-import { createHardwareImageDom, DitherMode } from './ditherUtils';
+import { createHardwareImageDom, DitherMode, ImageAttrs, serializeImageAltMeta } from './ditherUtils';
 import { HardwareImage } from './HardwareImage';
 
 interface HybridEditorProps {
@@ -196,21 +196,68 @@ class WikiLinkWidget extends WidgetType {
   }
 }
 
+interface ImageMetaDom extends HTMLElement {
+  __nt01Img?: { from: number; to: number; src: string; rawAlt: string };
+}
+
 class InlineImageWidget extends WidgetType {
   constructor(
     private src: string,
-    private alt: string,
-    private ditherMode: DitherMode
+    private rawAlt: string,
+    private ditherMode: DitherMode,
+    private matchFrom: number,
+    private matchTo: number
   ) {
     super();
   }
 
   eq(other: InlineImageWidget) {
-    return other.src === this.src && other.alt === this.alt && other.ditherMode === this.ditherMode;
+    return (
+      other.src === this.src &&
+      other.rawAlt === this.rawAlt &&
+      other.ditherMode === this.ditherMode &&
+      other.matchFrom === this.matchFrom &&
+      other.matchTo === this.matchTo
+    );
   }
 
-  toDOM() {
-    return createHardwareImageDom(this.src, this.alt, this.ditherMode);
+  toDOM(view: EditorView) {
+    const outer = createHardwareImageDom({
+      rawSrc: this.src,
+      rawAlt: this.rawAlt,
+      defaultMode: this.ditherMode,
+      onUpdateAttrs: (nextAttrs: ImageAttrs) => {
+        const meta = (outer as ImageMetaDom).__nt01Img;
+        if (!meta) return;
+        const newAltStr = serializeImageAltMeta(nextAttrs);
+        const replacement = `![${newAltStr}](${meta.src})`;
+        const curDocLen = view.state.doc.length;
+        if (meta.from >= 0 && meta.to <= curDocLen) {
+          meta.rawAlt = newAltStr;
+          view.dispatch({
+            changes: { from: meta.from, to: meta.to, insert: replacement },
+          });
+        }
+      },
+    }) as ImageMetaDom;
+
+    outer.__nt01Img = {
+      from: this.matchFrom,
+      to: this.matchTo,
+      src: this.src,
+      rawAlt: this.rawAlt,
+    };
+    return outer;
+  }
+
+  updateDOM(dom: HTMLElement): boolean {
+    const metaDom = dom as ImageMetaDom;
+    if (!metaDom.__nt01Img || metaDom.__nt01Img.src !== this.src) return false;
+    // Keep existing DOM (and open controls bar!) alive while user adjusts size/align/mode
+    metaDom.__nt01Img.from = this.matchFrom;
+    metaDom.__nt01Img.to = this.matchTo;
+    metaDom.__nt01Img.rawAlt = this.rawAlt;
+    return true;
   }
 
   ignoreEvent() {
@@ -218,12 +265,46 @@ class InlineImageWidget extends WidgetType {
   }
 }
 
+type ColAlign = 'left' | 'center' | 'right';
+
+interface EditableTableDom extends HTMLElement {
+  __nt01Table?: {
+    from: number;
+    to: number;
+    renderedCols: number;
+    renderedRows: number;
+    renderedAligns: string;
+    headers: string[];
+    aligns: ColAlign[];
+    rows: string[][];
+    debounceTimer: number | null;
+  };
+}
+
+function serializeMarkdownTable(headers: string[], aligns: ColAlign[], rows: string[][]): string {
+  const esc = (s: string) => s.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ').trim() || ' ';
+  const colCount = Math.max(1, headers.length);
+  const hdr = `| ${Array.from({ length: colCount }).map((_, c) => esc(headers[c] || '')).join(' | ')} |`;
+  const sep = `| ${Array.from({ length: colCount })
+    .map((_, c) => {
+      const a = aligns[c] || 'left';
+      return a === 'center' ? ':---:' : a === 'right' ? '---:' : ':---';
+    })
+    .join(' | ')} |`;
+  const body = rows.map(
+    (r) => `| ${Array.from({ length: colCount }).map((_, c) => esc(r[c] || '')).join(' | ')} |`
+  );
+  return [hdr, sep, ...body].join('\n');
+}
+
+// Direct Inline Spreadsheet-Style Editable Table Widget (no raw Markdown pipes needed!)
 class VisualTableWidget extends WidgetType {
   constructor(
     private headers: string[],
-    private aligns: string[],
+    private aligns: ColAlign[],
     private rows: string[][],
-    private startPos: number
+    private startPos: number,
+    private endPos: number
   ) {
     super();
   }
@@ -231,64 +312,292 @@ class VisualTableWidget extends WidgetType {
   eq(other: VisualTableWidget) {
     return (
       other.startPos === this.startPos &&
+      other.endPos === this.endPos &&
       JSON.stringify(other.headers) === JSON.stringify(this.headers) &&
+      JSON.stringify(other.aligns) === JSON.stringify(this.aligns) &&
       JSON.stringify(other.rows) === JSON.stringify(this.rows)
     );
   }
 
   toDOM(view: EditorView) {
-    const wrap = document.createElement('div');
+    const wrap = document.createElement('div') as EditableTableDom;
     wrap.className = 'cm-visual-table-wrap';
+    wrap.onmousedown = (e) => e.stopPropagation();
 
+    const state = {
+      from: this.startPos,
+      to: this.endPos,
+      renderedCols: this.headers.length,
+      renderedRows: this.rows.length,
+      renderedAligns: this.aligns.join(','),
+      headers: [...this.headers],
+      aligns: [...this.aligns] as ColAlign[],
+      rows: this.rows.map((r) => [...r]),
+      debounceTimer: null as number | null,
+      isCommitting: false,
+    };
+    wrap.__nt01Table = state;
+
+    const commitToDoc = (immediate = false) => {
+      const run = () => {
+        if (state.isCommitting) return;
+        if (state.debounceTimer) {
+          window.clearTimeout(state.debounceTimer);
+          state.debounceTimer = null;
+        }
+        const nextMd = serializeMarkdownTable(state.headers, state.aligns, state.rows);
+        const curLen = view.state.doc.length;
+        if (state.from >= 0 && state.to <= curLen) {
+          const prevSlice = view.state.doc.sliceString(state.from, state.to);
+          if (prevSlice !== nextMd) {
+            state.isCommitting = true;
+            try {
+              const newEnd = state.from + nextMd.length;
+              view.dispatch({
+                changes: { from: state.from, to: state.to, insert: nextMd },
+              });
+              state.to = newEnd;
+            } finally {
+              state.isCommitting = false;
+            }
+          }
+        }
+      };
+
+      if (immediate) {
+        run();
+      } else {
+        if (state.debounceTimer) window.clearTimeout(state.debounceTimer);
+        state.debounceTimer = window.setTimeout(run, 180);
+      }
+    };
+
+    // Header bar with direct +ROW / -ROW / +COL / -COL controls
     const bar = document.createElement('div');
     bar.className = 'cm-visual-table-bar';
+
     const titleSpan = document.createElement('span');
-    titleSpan.textContent = `TABLE (${this.rows.length}×${this.headers.length})`;
-    const editHint = document.createElement('span');
-    editHint.textContent = 'CLICK TO EDIT';
-    editHint.style.color = 'var(--accent)';
+    titleSpan.textContent = `TABLE (${state.rows.length}×${state.headers.length}) // EDIT DIRECTLY`;
+
+    const controls = document.createElement('div');
+    controls.className = 'cm-table-controls';
+
+    const makeCtrlBtn = (label: string, title: string, onClick: () => void) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'cm-table-btn';
+      btn.textContent = label;
+      btn.title = title;
+      btn.onmousedown = (e) => e.preventDefault();
+      btn.onclick = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        onClick();
+      };
+      return btn;
+    };
+
+    controls.appendChild(
+      makeCtrlBtn('+ROW', 'Add row', () => {
+        state.rows.push(state.headers.map(() => ''));
+        commitToDoc(true);
+      })
+    );
+    controls.appendChild(
+      makeCtrlBtn('-ROW', 'Remove last row', () => {
+        if (state.rows.length <= 1) return;
+        state.rows.pop();
+        commitToDoc(true);
+      })
+    );
+    controls.appendChild(
+      makeCtrlBtn('+COL', 'Add column', () => {
+        if (state.headers.length >= 8) return;
+        state.headers.push(`Col ${state.headers.length + 1}`);
+        state.aligns.push('left');
+        state.rows.forEach((r) => r.push(''));
+        commitToDoc(true);
+      })
+    );
+    controls.appendChild(
+      makeCtrlBtn('-COL', 'Remove last column', () => {
+        if (state.headers.length <= 1) return;
+        state.headers.pop();
+        state.aligns.pop();
+        state.rows.forEach((r) => r.pop());
+        commitToDoc(true);
+      })
+    );
+
     bar.appendChild(titleSpan);
-    bar.appendChild(editHint);
+    bar.appendChild(controls);
     wrap.appendChild(bar);
 
+    // Editable Grid Table
     const table = document.createElement('table');
     table.className = 'cm-visual-table';
 
+    const cellMatrix: HTMLElement[][] = []; // row 0 = headers, rows 1..N = body
+
+    const attachCellKeyNav = (el: HTMLElement, rowIdx: number, colIdx: number) => {
+      el.onkeydown = (e) => {
+        e.stopPropagation();
+        const totalRows = cellMatrix.length;
+        const totalCols = state.headers.length;
+
+        if (e.key === 'Tab') {
+          e.preventDefault();
+          commitToDoc(true);
+          let nextR = rowIdx;
+          let nextC = colIdx + (e.shiftKey ? -1 : 1);
+          if (nextC >= totalCols) {
+            nextC = 0;
+            nextR += 1;
+          } else if (nextC < 0) {
+            nextC = totalCols - 1;
+            nextR -= 1;
+          }
+          if (nextR >= totalRows) {
+            // Auto-add a new row when Tabbing past the final cell!
+            state.rows.push(state.headers.map(() => ''));
+            commitToDoc(true);
+            return;
+          }
+          if (nextR >= 0 && cellMatrix[nextR]?.[nextC]) {
+            cellMatrix[nextR][nextC].focus();
+          }
+        } else if (e.key === 'Enter' && !e.shiftKey) {
+          e.preventDefault();
+          commitToDoc(true);
+          const nextR = rowIdx + 1;
+          if (nextR < totalRows && cellMatrix[nextR]?.[colIdx]) {
+            cellMatrix[nextR][colIdx].focus();
+          } else {
+            state.rows.push(state.headers.map(() => ''));
+            commitToDoc(true);
+          }
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          commitToDoc(true);
+          el.blur();
+        }
+      };
+    };
+
+    // Header Row
     const thead = document.createElement('thead');
     const htr = document.createElement('tr');
-    this.headers.forEach((h, idx) => {
+    const headerCells: HTMLElement[] = [];
+
+    state.headers.forEach((h, cIdx) => {
       const th = document.createElement('th');
-      th.style.textAlign = this.aligns[idx] || 'left';
-      th.textContent = h.replace(/`/g, '').replace(/\*\*/g, '');
+      const inner = document.createElement('div');
+      inner.className = 'cm-table-th-inner';
+
+      const edit = document.createElement('div');
+      edit.className = 'cm-table-cell-edit cm-table-cell-edit--header';
+      edit.contentEditable = 'true';
+      edit.spellcheck = false;
+      edit.style.textAlign = state.aligns[cIdx] || 'left';
+      edit.textContent = h.replace(/\\\|/g, '|');
+      edit.oninput = () => {
+        state.headers[cIdx] = edit.textContent || '';
+        commitToDoc(false);
+      };
+      edit.onblur = () => {
+        if (!state.isCommitting) queueMicrotask(() => commitToDoc(true));
+      };
+      attachCellKeyNav(edit, 0, cIdx);
+      headerCells.push(edit);
+
+      const alignBtn = document.createElement('button');
+      alignBtn.type = 'button';
+      alignBtn.className = 'cm-table-align-btn';
+      const curAlign = state.aligns[cIdx] || 'left';
+      alignBtn.textContent = curAlign === 'center' ? 'C' : curAlign === 'right' ? 'R' : 'L';
+      alignBtn.title = `Column alignment: ${curAlign.toUpperCase()} (click to cycle L/C/R)`;
+      alignBtn.onmousedown = (e) => e.preventDefault();
+      alignBtn.onclick = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const next: ColAlign = curAlign === 'left' ? 'center' : curAlign === 'center' ? 'right' : 'left';
+        state.aligns[cIdx] = next;
+        commitToDoc(true);
+      };
+
+      inner.appendChild(edit);
+      inner.appendChild(alignBtn);
+      th.appendChild(inner);
       htr.appendChild(th);
     });
+    cellMatrix.push(headerCells);
     thead.appendChild(htr);
     table.appendChild(thead);
 
+    // Body Rows
     const tbody = document.createElement('tbody');
-    this.rows.forEach((r) => {
+    state.rows.forEach((r, rIdx) => {
       const tr = document.createElement('tr');
-      this.headers.forEach((_, idx) => {
+      const rowCells: HTMLElement[] = [];
+
+      state.headers.forEach((_, cIdx) => {
         const td = document.createElement('td');
-        td.style.textAlign = this.aligns[idx] || 'left';
-        td.textContent = (r[idx] || '').replace(/`/g, '').replace(/\*\*/g, '');
+        const edit = document.createElement('div');
+        edit.className = 'cm-table-cell-edit';
+        edit.contentEditable = 'true';
+        edit.spellcheck = false;
+        edit.style.textAlign = state.aligns[cIdx] || 'left';
+        edit.textContent = (r[cIdx] || '').replace(/\\\|/g, '|');
+        edit.oninput = () => {
+          state.rows[rIdx][cIdx] = edit.textContent || '';
+          commitToDoc(false);
+        };
+        edit.onblur = () => {
+        if (!state.isCommitting) queueMicrotask(() => commitToDoc(true));
+      };
+        attachCellKeyNav(edit, rIdx + 1, cIdx);
+        rowCells.push(edit);
+        td.appendChild(edit);
         tr.appendChild(td);
       });
+
+      cellMatrix.push(rowCells);
       tbody.appendChild(tr);
     });
     table.appendChild(tbody);
     wrap.appendChild(table);
 
-    wrap.onmousedown = (e) => {
-      e.preventDefault();
-      view.dispatch({
-        selection: { anchor: this.startPos },
-        effects: EditorView.scrollIntoView(this.startPos, { y: 'center' }),
-      });
-      view.focus();
-    };
-
     return wrap;
+  }
+
+  // CRITICAL CodeMirror 6 hook: keep DOM & cell focus intact while user types inside any cell!
+  updateDOM(dom: HTMLElement): boolean {
+    const tblDom = dom as EditableTableDom;
+    const st = tblDom.__nt01Table;
+    if (!st) return false;
+
+    const sameShape =
+      st.renderedCols === this.headers.length &&
+      st.renderedRows === this.rows.length &&
+      st.renderedAligns === this.aligns.join(',');
+
+    if (!sameShape) return false;
+
+    st.from = this.startPos;
+    st.to = this.endPos;
+
+    if (dom.contains(document.activeElement)) {
+      return true;
+    }
+
+    // Also keep DOM if content already matches
+    if (
+      JSON.stringify(st.headers) === JSON.stringify(this.headers) &&
+      JSON.stringify(st.rows) === JSON.stringify(this.rows)
+    ) {
+      return true;
+    }
+    return false;
   }
 
   ignoreEvent() {
@@ -355,10 +664,10 @@ function createBlockWidgetsField(ditherModeRef: React.MutableRefObject<DitherMod
         const line = doc.line(ln);
         const text = line.text;
 
-        // 1. Multi-line Markdown Table -> single block replace widget when selection is outside the table
+        // 1. Multi-line Markdown Table -> ALWAYS rendered as direct inline editable spreadsheet table in Live Preview!
         if (/^\s*\|.+\|\s*$/.test(text) && ln + 1 <= doc.lines && isTableSepLine(doc.line(ln + 1).text)) {
           const headers = parseTableCells(text);
-          const aligns = parseTableCells(doc.line(ln + 1).text).map((c) =>
+          const aligns: ColAlign[] = parseTableCells(doc.line(ln + 1).text).map((c) =>
             c.startsWith(':') && c.endsWith(':') ? 'center' : c.endsWith(':') ? 'right' : 'left'
           );
           const rows: string[][] = [];
@@ -367,47 +676,45 @@ function createBlockWidgetsField(ditherModeRef: React.MutableRefObject<DitherMod
             endLn++;
             rows.push(parseTableCells(doc.line(endLn).text));
           }
+          if (rows.length === 0) rows.push(headers.map(() => ''));
 
-          const cursorInTable = selStartLine <= endLn && selEndLine >= ln;
-          if (!cursorInTable) {
-            const endPos = doc.line(endLn).to;
-            builder.add(
-              line.from,
-              endPos,
-              Decoration.replace({
-                widget: new VisualTableWidget(headers, aligns, rows, line.from),
-                block: true,
-              })
-            );
-          }
+          const endPos = doc.line(endLn).to;
+          builder.add(
+            line.from,
+            endPos,
+            Decoration.replace({
+              widget: new VisualTableWidget(headers, aligns, rows, line.from, endPos),
+              block: true,
+            })
+          );
           ln = endLn;
           continue;
         }
 
-        // 2. Standalone Inline Markdown Image ![alt](path)
+        // 2. Standalone Inline Markdown Image ![alt|w=...|align=...|mode=...](path)
         const soloImg = /^\s*!\[([^\]]*)\]\(([^)\n]+)\)\s*$/.exec(text);
         const cursorOnLine = selStartLine <= ln && selEndLine >= ln;
         if (soloImg) {
           const alt = soloImg[1];
           const src = soloImg[2].trim();
+          const imgStart = line.from + text.indexOf('![');
+          const imgEnd = imgStart + soloImg[0].trim().length;
           if (src) {
             if (!cursorOnLine) {
-              // Hide raw Markdown image syntax when cursor is away from this line
               builder.add(
                 line.from,
                 line.to,
                 Decoration.replace({
-                  widget: new InlineImageWidget(src, alt, ditherModeRef.current),
+                  widget: new InlineImageWidget(src, alt, ditherModeRef.current, imgStart, imgEnd),
                   block: true,
                 })
               );
             } else {
-              // Show editable syntax + live image preview below
               builder.add(
                 line.to,
                 line.to,
                 Decoration.widget({
-                  widget: new InlineImageWidget(src, alt, ditherModeRef.current),
+                  widget: new InlineImageWidget(src, alt, ditherModeRef.current, imgStart, imgEnd),
                   side: 1,
                   block: true,
                 })
@@ -423,12 +730,14 @@ function createBlockWidgetsField(ditherModeRef: React.MutableRefObject<DitherMod
         while ((imgMatch = imgRe.exec(text)) !== null) {
           const alt = imgMatch[1];
           const src = imgMatch[2].trim();
+          const imgStart = line.from + imgMatch.index;
+          const imgEnd = imgStart + imgMatch[0].length;
           if (src) {
             builder.add(
               line.to,
               line.to,
               Decoration.widget({
-                widget: new InlineImageWidget(src, alt, ditherModeRef.current),
+                widget: new InlineImageWidget(src, alt, ditherModeRef.current, imgStart, imgEnd),
                 side: 1,
                 block: true,
               })

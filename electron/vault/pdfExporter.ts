@@ -164,12 +164,35 @@ export function markdownToPrintHtml(
       continue;
     }
 
-    // Image
+    // Image (supports extended alt syntax: ![Caption|w=60%|align=center|mode=raw](path))
     const imgMatch = /^!\[([^\]]*)\]\(([^)]+)\)$/.exec(trimmed);
     if (imgMatch) {
       const uri = resolveLocalImageDataUri(imgMatch[2], vaultRootPath);
       if (uri) {
-        bodyParts.push(`<figure><img src="${uri}" alt="${escapeHtml(imgMatch[1])}" />${imgMatch[1] ? `<figcaption>${escapeHtml(imgMatch[1])}</figcaption>` : ''}</figure>`);
+        const metaParts = imgMatch[1].split('|');
+        const caption = (metaParts[0] || '').trim();
+        let widthPct = 85;
+        let align = 'center';
+        for (let m = 1; m < metaParts.length; m++) {
+          const tok = metaParts[m].trim().toLowerCase();
+          const wm = /^(?:w=)?(\d{2,3})%?$/.exec(tok);
+          if (wm) widthPct = Math.max(20, Math.min(100, Number(wm[1])));
+          const am = /^align=(left|center|right|full)$/.exec(tok);
+          if (am) align = am[1] === 'full' ? 'center' : am[1];
+          if (tok === 'full') {
+            widthPct = 100;
+            align = 'center';
+          }
+        }
+        bodyParts.push(
+          `<figure style="text-align:${align};"><img src="${uri}" alt="${escapeHtml(
+            caption
+          )}" style="width:${widthPct}%;max-height:none;" />${
+            caption && caption !== 'image' && caption !== 'pasted-image'
+              ? `<figcaption>${escapeHtml(caption)}</figcaption>`
+              : ''
+          }</figure>`
+        );
       }
       i++;
       continue;

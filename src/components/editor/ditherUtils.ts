@@ -1,7 +1,57 @@
-// 4-Tone Reflective Olive LCD Dithering Engine (Strict 2px logical pixel grid)
-// Modes: 'raw' | 'bayer' (Ordered 4x4) | 'atkinson' (Error Diffusion)
+// 4-Tone Reflective Olive LCD Dithering Engine & Adjustable Hardware Image Controls
+// Strict 2px logical pixel grid
 
 export type DitherMode = 'raw' | 'bayer' | 'atkinson';
+export type ImageAlign = 'left' | 'center' | 'right' | 'full';
+
+export interface ImageAttrs {
+  alt: string;
+  widthPct: number; // 20..100
+  align: ImageAlign;
+  mode?: DitherMode;
+}
+
+// Parse extended Markdown alt syntax: "Caption|w=60%|align=center|mode=atkinson"
+export function parseImageAltMeta(rawAlt: string): ImageAttrs {
+  const parts = rawAlt.split('|');
+  const alt = (parts[0] || '').trim();
+  let widthPct = 75;
+  let align: ImageAlign = 'left';
+  let mode: DitherMode | undefined;
+
+  for (let i = 1; i < parts.length; i++) {
+    const token = parts[i].trim().toLowerCase();
+    const wMatch = /^(?:w=)?(\d{2,3})%?$/.exec(token);
+    if (wMatch) {
+      widthPct = Math.max(20, Math.min(100, Number(wMatch[1])));
+      continue;
+    }
+    const aMatch = /^align=(left|center|right|full)$/.exec(token);
+    if (aMatch) {
+      align = aMatch[1] as ImageAlign;
+      continue;
+    }
+    if (token === 'left' || token === 'center' || token === 'right' || token === 'full') {
+      align = token;
+      continue;
+    }
+    const mMatch = /^mode=(raw|bayer|atkinson)$/.exec(token);
+    if (mMatch) {
+      mode = mMatch[1] as DitherMode;
+    }
+  }
+
+  if (align === 'full') widthPct = 100;
+  return { alt, widthPct, align, mode };
+}
+
+export function serializeImageAltMeta(attrs: ImageAttrs): string {
+  const tokens: string[] = [attrs.alt.replace(/\|/g, '').trim() || 'image'];
+  tokens.push(`w=${Math.round(attrs.widthPct)}%`);
+  tokens.push(`align=${attrs.align}`);
+  if (attrs.mode) tokens.push(`mode=${attrs.mode}`);
+  return tokens.join('|');
+}
 
 // Exact 4-Tone Olive LCD palette (darkest index 0 -> lightest index 3)
 const LCD_PALETTE: ReadonlyArray<readonly [number, number, number]> = [
@@ -27,14 +77,13 @@ export function renderDitheredToCanvas(
   img: HTMLImageElement,
   canvas: HTMLCanvasElement,
   mode: Exclude<DitherMode, 'raw'>,
-  maxDisplayWidth = 560,
-  maxDisplayHeight = 220
+  maxDisplayWidth = 760,
+  maxDisplayHeight = 420
 ) {
   const srcW = img.naturalWidth || img.width;
   const srcH = img.naturalHeight || img.height;
   if (!srcW || !srcH) return;
 
-  // Target display dimensions snapped to even integers, then processed at 1/2 resolution (so 1 pixel = 2px CSS!)
   const ratio = Math.min(maxDisplayWidth / srcW, maxDisplayHeight / srcH);
   const displayW = Math.max(32, Math.floor((srcW * ratio) / 2) * 2);
   const displayH = Math.max(24, Math.floor((srcH * ratio) / 2) * 2);
@@ -43,8 +92,8 @@ export function renderDitheredToCanvas(
 
   canvas.width = gridW;
   canvas.height = gridH;
-  canvas.style.width = `${gridW * 2}px`;
-  canvas.style.height = `${gridH * 2}px`;
+  canvas.style.width = '100%';
+  canvas.style.height = 'auto';
 
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) return;
@@ -54,7 +103,6 @@ export function renderDitheredToCanvas(
   const imgData = ctx.getImageData(0, 0, gridW, gridH);
   const data = imgData.data;
 
-  // Compute luminance array
   const lum = new Float32Array(gridW * gridH);
   for (let i = 0; i < gridW * gridH; i++) {
     const r = data[i * 4];
@@ -77,7 +125,6 @@ export function renderDitheredToCanvas(
       }
     }
   } else {
-    // Atkinson error diffusion (distributes 6/8 of error for crisp high-contrast hardware LCD look)
     const levels = [20, 100, 175, 245];
     for (let y = 0; y < gridH; y++) {
       for (let x = 0; x < gridW; x++) {
@@ -123,33 +170,244 @@ export function resolveVaultImageSrc(rawSrc: string): string {
   return `nt01-asset://vault/${encodedPath}`;
 }
 
+export interface HardwareImageDomOptions {
+  rawSrc: string;
+  rawAlt: string;
+  defaultMode: DitherMode;
+  onUpdateAttrs?: (nextAttrs: ImageAttrs) => void;
+}
+
 // Pure DOM builder used by CodeMirror 6 WidgetType for inline Markdown images
-export function createHardwareImageDom(
-  rawSrc: string,
-  alt: string,
-  initialMode: DitherMode = 'atkinson'
-): HTMLElement {
-  let currentMode: DitherMode = initialMode;
-  const resolvedSrc = resolveVaultImageSrc(rawSrc);
+// Controls (RAW/BAYER/ATKIN + Size 25-100% + Align LEFT/CENTER/RIGHT/FULL + Corner Drag Resize) appear ONLY when clicked!
+export function createHardwareImageDom(opts: HardwareImageDomOptions): HTMLElement {
+  const parsed = parseImageAltMeta(opts.rawAlt);
+  let state: ImageAttrs = {
+    alt: parsed.alt,
+    widthPct: parsed.widthPct,
+    align: parsed.align,
+    mode: parsed.mode ?? opts.defaultMode,
+  };
+
+  const resolvedSrc = resolveVaultImageSrc(opts.rawSrc);
+
+  // Outer alignment wrapper spans 100% of editor column so LEFT / CENTER / RIGHT / FULL work cleanly
+  const outer = document.createElement('div');
+  outer.className = `hw-image-outer hw-image-align--${state.align}`;
 
   const frame = document.createElement('div');
-  frame.className = 'hw-image-frame';
-  frame.title = 'Click image to toggle RAW / BAYER / ATKINSON LCD mode';
+  frame.className = 'hw-image-frame hw-image-frame--inline';
+  frame.style.width = `${state.align === 'full' ? 100 : state.widthPct}%`;
+  frame.title = 'Click image to adjust size, alignment, and RAW / BAYER / ATKINSON LCD mode';
 
   const bar = document.createElement('div');
-  bar.className = 'hw-image-bar';
+  bar.className = 'hw-image-bar hw-image-bar--rich';
   bar.onmousedown = (e) => e.stopPropagation();
   bar.onclick = (e) => e.stopPropagation();
 
-  const label = document.createElement('span');
-  label.textContent = (alt || rawSrc.split('/').pop() || 'IMAGE').toUpperCase().slice(0, 28);
+  // Row 1: Display Mode + Size indicator
+  const row1 = document.createElement('div');
+  row1.className = 'hw-image-bar-row';
 
   const modesWrap = document.createElement('div');
   modesWrap.className = 'hw-image-modes';
 
-  const viewport = document.createElement('div');
-  viewport.className = 'hw-image-viewport';
+  const sizeLabel = document.createElement('span');
+  sizeLabel.className = 'hw-image-size-readout';
 
+  // Row 2: Size Presets + Align/Layout controls
+  const row2 = document.createElement('div');
+  row2.className = 'hw-image-bar-row';
+
+  const sizeGroup = document.createElement('div');
+  sizeGroup.className = 'hw-image-modes';
+
+  const alignGroup = document.createElement('div');
+  alignGroup.className = 'hw-image-modes';
+
+  const viewport = document.createElement('div');
+  viewport.className = 'hw-image-viewport hw-image-viewport--fluid';
+
+  const img = document.createElement('img');
+  img.alt = state.alt;
+  img.crossOrigin = 'anonymous';
+  img.src = resolvedSrc;
+
+  const canvas = document.createElement('canvas');
+  canvas.style.display = 'none';
+
+  // Corner pixel resize grip (visible only when controls are open)
+  const resizeHandle = document.createElement('div');
+  resizeHandle.className = 'hw-image-resize-handle';
+  resizeHandle.title = 'Drag horizontally to resize image width';
+
+  const modeButtons: Record<DitherMode, HTMLButtonElement> = {
+    raw: document.createElement('button'),
+    bayer: document.createElement('button'),
+    atkinson: document.createElement('button'),
+  };
+  const modeLabels: Record<DitherMode, string> = { raw: 'RAW', bayer: 'BAYER', atkinson: 'ATKIN' };
+
+  const sizePresets = [25, 50, 75, 100];
+  const sizeButtons: Record<number, HTMLButtonElement> = {};
+
+  const alignValues: ImageAlign[] = ['left', 'center', 'right', 'full'];
+  const alignButtons: Record<ImageAlign, HTMLButtonElement> = {
+    left: document.createElement('button'),
+    center: document.createElement('button'),
+    right: document.createElement('button'),
+    full: document.createElement('button'),
+  };
+  const alignLabels: Record<ImageAlign, string> = { left: 'L', center: 'C', right: 'R', full: 'FULL' };
+
+  const commitChange = () => {
+    if (opts.onUpdateAttrs) {
+      opts.onUpdateAttrs({ ...state });
+    }
+  };
+
+  const applyVisualState = () => {
+    const activeMode = state.mode ?? opts.defaultMode;
+    outer.className = `hw-image-outer hw-image-align--${state.align}`;
+    frame.style.width = `${state.align === 'full' ? 100 : state.widthPct}%`;
+    sizeLabel.textContent = `${Math.round(state.align === 'full' ? 100 : state.widthPct)}% // ${state.align.toUpperCase()}`;
+
+    (['raw', 'bayer', 'atkinson'] as DitherMode[]).forEach((m) => {
+      modeButtons[m].className = `hw-image-mode-btn ${activeMode === m ? 'is-active' : ''}`;
+    });
+
+    sizePresets.forEach((p) => {
+      sizeButtons[p].className = `hw-image-mode-btn ${Math.round(state.widthPct) === p ? 'is-active' : ''}`;
+    });
+
+    alignValues.forEach((a) => {
+      alignButtons[a].className = `hw-image-mode-btn ${state.align === a ? 'is-active' : ''}`;
+    });
+
+    if (activeMode === 'raw') {
+      img.style.display = 'block';
+      canvas.style.display = 'none';
+    } else if (img.complete && img.naturalWidth > 0) {
+      try {
+        renderDitheredToCanvas(img, canvas, activeMode);
+        img.style.display = 'none';
+        canvas.style.display = 'block';
+      } catch {
+        img.style.display = 'block';
+        canvas.style.display = 'none';
+      }
+    } else {
+      img.style.display = 'block';
+      canvas.style.display = 'none';
+    }
+  };
+
+  (['raw', 'bayer', 'atkinson'] as DitherMode[]).forEach((m) => {
+    const btn = modeButtons[m];
+    btn.type = 'button';
+    btn.textContent = modeLabels[m];
+    btn.onmousedown = (e) => e.preventDefault();
+    btn.onclick = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      state.mode = m;
+      applyVisualState();
+      commitChange();
+    };
+    modesWrap.appendChild(btn);
+  });
+
+  // Fine "-" button
+  const decBtn = document.createElement('button');
+  decBtn.type = 'button';
+  decBtn.className = 'hw-image-mode-btn';
+  decBtn.textContent = '-';
+  decBtn.title = 'Decrease width by 5%';
+  decBtn.onmousedown = (e) => e.preventDefault();
+  decBtn.onclick = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (state.align === 'full') state.align = 'center';
+    state.widthPct = Math.max(20, Math.round(state.widthPct - 5));
+    applyVisualState();
+    commitChange();
+  };
+  sizeGroup.appendChild(decBtn);
+
+  sizePresets.forEach((p) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = `${p}%`;
+    btn.onmousedown = (e) => e.preventDefault();
+    btn.onclick = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      state.widthPct = p;
+      if (p < 100 && state.align === 'full') state.align = 'center';
+      applyVisualState();
+      commitChange();
+    };
+    sizeButtons[p] = btn;
+    sizeGroup.appendChild(btn);
+  });
+
+  // Fine "+" button
+  const incBtn = document.createElement('button');
+  incBtn.type = 'button';
+  incBtn.className = 'hw-image-mode-btn';
+  incBtn.textContent = '+';
+  incBtn.title = 'Increase width by 5%';
+  incBtn.onmousedown = (e) => e.preventDefault();
+  incBtn.onclick = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    state.widthPct = Math.min(100, Math.round(state.widthPct + 5));
+    applyVisualState();
+    commitChange();
+  };
+  sizeGroup.appendChild(incBtn);
+
+  alignValues.forEach((a) => {
+    const btn = alignButtons[a];
+    btn.type = 'button';
+    btn.textContent = alignLabels[a];
+    btn.title = `Align ${a}`;
+    btn.onmousedown = (e) => e.preventDefault();
+    btn.onclick = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      state.align = a;
+      if (a === 'full') state.widthPct = 100;
+      else if (state.widthPct === 100) state.widthPct = 75;
+      applyVisualState();
+      commitChange();
+    };
+    alignGroup.appendChild(btn);
+  });
+
+  // Drag corner handle for smooth horizontal resizing
+  resizeHandle.onmousedown = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const startX = e.clientX;
+    const outerWidth = Math.max(200, outer.getBoundingClientRect().width);
+    const startPct = state.align === 'full' ? 100 : state.widthPct;
+    if (state.align === 'full') state.align = 'left';
+
+    const onMove = (ev: MouseEvent) => {
+      const deltaPct = ((ev.clientX - startX) / outerWidth) * 100;
+      state.widthPct = Math.max(20, Math.min(100, Math.round((startPct + deltaPct) / 5) * 5));
+      applyVisualState();
+    };
+    const onUp = () => {
+      document.removeEventListener('mousemove', onMove);
+      document.removeEventListener('mouseup', onUp);
+      commitChange();
+    };
+    document.addEventListener('mousemove', onMove);
+    document.addEventListener('mouseup', onUp);
+  };
+
+  // Click-to-reveal controls
   const closeControls = () => {
     frame.classList.remove('is-controls-open');
     document.removeEventListener('mousedown', onOutsideClick);
@@ -165,7 +423,6 @@ export function createHardwareImageDom(
     e.stopPropagation();
     const isOpen = frame.classList.toggle('is-controls-open');
     if (isOpen) {
-      // Close any other open image bars first
       document.querySelectorAll('.hw-image-frame.is-controls-open').forEach((el) => {
         if (el !== frame) el.classList.remove('is-controls-open');
       });
@@ -175,76 +432,25 @@ export function createHardwareImageDom(
     }
   };
 
-  const img = document.createElement('img');
-  img.alt = alt;
-  img.crossOrigin = 'anonymous';
-  img.src = resolvedSrc;
-
-  const canvas = document.createElement('canvas');
-  canvas.style.display = 'none';
-
-  const buttons: Record<DitherMode, HTMLButtonElement> = {
-    raw: document.createElement('button'),
-    bayer: document.createElement('button'),
-    atkinson: document.createElement('button'),
-  };
-
-  const labels: Record<DitherMode, string> = {
-    raw: 'RAW',
-    bayer: 'BAYER',
-    atkinson: 'ATKIN',
-  };
-
-  const applyMode = () => {
-    (['raw', 'bayer', 'atkinson'] as DitherMode[]).forEach((m) => {
-      buttons[m].className = `hw-image-mode-btn ${currentMode === m ? 'is-active' : ''}`;
-    });
-
-    if (currentMode === 'raw') {
-      img.style.display = 'block';
-      canvas.style.display = 'none';
-    } else if (img.complete && img.naturalWidth > 0) {
-      try {
-        renderDitheredToCanvas(img, canvas, currentMode);
-        img.style.display = 'none';
-        canvas.style.display = 'block';
-      } catch {
-        img.style.display = 'block';
-        canvas.style.display = 'none';
-      }
-    } else {
-      // Keep raw img mounted until onload triggers dithering
-      img.style.display = 'block';
-      canvas.style.display = 'none';
-    }
-  };
-
-  (['raw', 'bayer', 'atkinson'] as DitherMode[]).forEach((m) => {
-    const btn = buttons[m];
-    btn.type = 'button';
-    btn.textContent = labels[m];
-    btn.onmousedown = (e) => e.preventDefault();
-    btn.onclick = (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      currentMode = m;
-      applyMode();
-    };
-    modesWrap.appendChild(btn);
-  });
-
-  img.onload = () => applyMode();
+  img.onload = () => applyVisualState();
   img.onerror = () => {
-    viewport.innerHTML = `<div style="padding:12px;font-family:var(--font-chrome);font-size:10px;color:var(--lcd-3);">IMG NOT FOUND: ${rawSrc}</div>`;
+    viewport.innerHTML = `<div style="padding:12px;font-family:var(--font-chrome);font-size:10px;color:var(--lcd-3);">IMG NOT FOUND: ${opts.rawSrc}</div>`;
   };
 
-  bar.appendChild(label);
-  bar.appendChild(modesWrap);
+  row1.appendChild(modesWrap);
+  row1.appendChild(sizeLabel);
+  row2.appendChild(sizeGroup);
+  row2.appendChild(alignGroup);
+  bar.appendChild(row1);
+  bar.appendChild(row2);
+
   viewport.appendChild(img);
   viewport.appendChild(canvas);
   frame.appendChild(bar);
   frame.appendChild(viewport);
-  applyMode();
+  frame.appendChild(resizeHandle);
+  outer.appendChild(frame);
 
-  return frame;
+  applyVisualState();
+  return outer;
 }

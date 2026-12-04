@@ -183,9 +183,9 @@
   padding: 0 2px;
 }
 
-/* Visual Rendered Table Widget in Live Preview */
+/* Direct Inline Editable Visual Table Widget in Live Preview */
 .cm-visual-table-wrap {
-  margin: 8px 0;
+  margin: 10px 0;
   border: 2px solid var(--shell-ink);
   background: var(--paper-bg);
   box-shadow: 4px 4px 0 var(--paper-rule);
@@ -196,7 +196,8 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 2px 6px;
+  gap: 8px;
+  padding: 4px 6px;
   background: var(--shell-mid);
   border-bottom: 2px solid var(--shell-ink);
   font-family: var(--font-chrome);
@@ -204,30 +205,109 @@
   color: var(--shell-ink);
 }
 
+.cm-table-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.cm-table-btn {
+  height: 18px;
+  padding: 0 6px;
+  background: var(--shell-base);
+  color: var(--shell-ink);
+  border: 2px solid var(--shell-ink);
+  box-shadow: inset 2px 2px 0 var(--shell-hi), inset -2px -2px 0 var(--shell-shadow);
+  font-family: var(--font-chrome);
+  font-size: 10px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.cm-table-btn:hover {
+  background: var(--shell-hi);
+}
+
+.cm-table-btn:active {
+  background: var(--shell-mid);
+  box-shadow: inset 2px 2px 0 var(--shell-shadow);
+}
+
 .cm-visual-table {
   width: 100%;
   border-collapse: collapse;
   font-family: var(--font-editor);
   font-size: 13px;
+  table-layout: fixed;
 }
 
 .cm-visual-table th,
 .cm-visual-table td {
   border: 2px solid var(--paper-rule);
-  padding: 6px 10px;
+  padding: 0;
+  vertical-align: top;
 }
 
 .cm-visual-table th {
   background: var(--paper-subtle);
   border-bottom: 2px solid var(--shell-ink);
+}
+
+.cm-table-th-inner {
+  display: flex;
+  align-items: stretch;
+  justify-content: space-between;
+  gap: 2px;
+}
+
+.cm-table-align-btn {
+  width: 20px;
+  flex-shrink: 0;
+  border: none;
+  border-left: 2px solid var(--paper-rule);
+  background: var(--shell-base);
+  color: var(--shell-ink);
+  font-family: var(--font-chrome);
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.cm-table-align-btn:hover {
+  background: var(--accent);
+  color: var(--paper-bg);
+}
+
+.cm-table-cell-edit {
+  display: block;
+  width: 100%;
+  min-height: 28px;
+  padding: 5px 8px;
+  outline: none;
+  color: var(--paper-ink);
+  font-family: var(--font-editor);
+  font-size: 13px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+}
+
+.cm-table-cell-edit--header {
   font-family: var(--font-chrome);
   font-size: 10px;
   text-transform: uppercase;
-  color: var(--shell-ink);
+  font-weight: 700;
+  min-height: 26px;
+  padding: 6px 8px;
 }
 
-.cm-visual-table tbody tr:nth-child(even) {
-  background: rgba(234, 228, 214, 0.45);
+.cm-table-cell-edit:focus {
+  background: var(--shell-hi);
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+
+.cm-visual-table tbody tr:nth-child(even) td {
+  background: rgba(234, 228, 214, 0.35);
 }
 
 /* Hardware-styled CodeMirror Search Panel (Ctrl+F) */
@@ -409,7 +489,30 @@
   font-size: 12px;
 }
 
-/* Hardware Image Widget (Clean frame by default; RAW / BAYER / ATKIN toolbar appears ONLY when image is clicked) */
+/* Outer alignment wrapper for inline adjustable images */
+.hw-image-outer {
+  display: flex;
+  width: 100%;
+  margin: 10px 0;
+}
+
+.hw-image-align--left {
+  justify-content: flex-start;
+}
+
+.hw-image-align--center {
+  justify-content: center;
+}
+
+.hw-image-align--right {
+  justify-content: flex-end;
+}
+
+.hw-image-align--full {
+  justify-content: stretch;
+}
+
+/* Hardware Image Widget (Clean frame by default; RAW/BAYER/ATKIN + Size + Align appear ONLY when image is clicked) */
 .hw-image-frame {
   display: inline-flex;
   flex-direction: column;
@@ -421,6 +524,11 @@
   box-shadow: 4px 4px 0 var(--paper-rule);
   position: relative;
   cursor: pointer;
+}
+
+.hw-image-frame--inline {
+  margin: 0;
+  min-width: 160px;
 }
 
 .hw-image-frame.is-controls-open {
@@ -439,16 +547,35 @@
   top: 6px;
   right: 6px;
   left: 6px;
-  z-index: 5;
+  z-index: 8;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
   padding: 4px 6px;
   background: var(--lcd-bezel);
   border: 2px solid var(--shell-ink);
   color: var(--shell-hi);
   font-family: var(--font-chrome);
   font-size: 10px;
+}
+
+.hw-image-bar--rich {
+  flex-direction: column;
+  align-items: stretch;
+}
+
+.hw-image-bar-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.hw-image-size-readout {
+  font-family: var(--font-chrome);
+  font-size: 10px;
+  color: var(--lcd-0);
 }
 
 .hw-image-frame.is-controls-open .hw-image-bar {
@@ -458,6 +585,7 @@
 .hw-image-modes {
   display: inline-flex;
   gap: 2px;
+  flex-wrap: wrap;
 }
 
 .hw-image-mode-btn {
@@ -485,13 +613,42 @@
   max-height: 260px;
 }
 
+.hw-image-viewport--fluid {
+  max-height: 460px;
+}
+
 .hw-image-viewport img,
 .hw-image-viewport canvas {
   display: block;
+  width: 100%;
+  height: auto;
   max-width: 100%;
-  max-height: 256px;
+  max-height: 456px;
   object-fit: contain;
   image-rendering: pixelated;
+}
+
+.hw-image-frame--cover .hw-image-viewport img,
+.hw-image-frame--cover .hw-image-viewport canvas {
+  width: auto;
+  max-height: 160px;
+}
+
+.hw-image-resize-handle {
+  display: none;
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: 12px;
+  height: 12px;
+  background: var(--accent);
+  border: 2px solid var(--shell-ink);
+  cursor: ew-resize;
+  z-index: 10;
+}
+
+.hw-image-frame.is-controls-open .hw-image-resize-handle {
+  display: block;
 }
 
 /* Collapsed YAML frontmatter pill in Live Preview */
