@@ -145,6 +145,7 @@ export class VaultManager {
   private watcher: fs.FSWatcher | null = null;
   private debounceTimer: NodeJS.Timeout | null = null;
   private suppressWatchUntil = 0;
+  private saveChains = new Map<string, Promise<unknown>>();
   private onChangeCallback: ((snapshot: VaultIndexSnapshot) => void) | null = null;
 
   constructor(initialVaultPath?: string) {
@@ -459,26 +460,43 @@ Referensi: [[Welcome to joraaa-notes]] | [[Hardware Design Spec]] | [[Planned Pr
     return doc;
   }
 
-  public async saveNote(relPath: string, content: string): Promise<NoteDocument> {
-    const full = this.resolveSafePath(relPath);
-    fs.mkdirSync(path.dirname(full), { recursive: true });
-    this.suppressWatchUntil = Date.now() + 600;
-    const tmp = `${full}.nt01tmp`;
+  public saveNote(relPath: string, content: string): Promise<NoteDocument> {
+    const prev = this.saveChains.get(relPath) ?? Promise.resolve();
+    const run = prev
+      .catch(() => undefined)
+      .then(async () => {
+        const full = this.resolveSafePath(relPath);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        this.suppressWatchUntil = Date.now() + 900;
+        const tmp = `${full}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.nt01tmp`;
 
-    if (getNoteFormat(relPath) === 'docx') {
-      const docxBuf = await markdownToDocxBuffer(content, this.vaultPath);
-      fs.writeFileSync(tmp, docxBuf);
-    } else {
-      fs.writeFileSync(tmp, content, 'utf8');
-    }
-    fs.renameSync(tmp, full);
+        try {
+          if (getNoteFormat(relPath) === 'docx') {
+            const docxBuf = await markdownToDocxBuffer(content, this.vaultPath);
+            fs.writeFileSync(tmp, docxBuf);
+          } else {
+            fs.writeFileSync(tmp, content, 'utf8');
+          }
+          fs.renameSync(tmp, full);
+        } catch (err) {
+          try {
+            if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+          } catch {
+            // ignore cleanup error
+          }
+          throw err;
+        }
 
-    const stat = fs.statSync(full);
-    this.indexer.upsert(relPath, content, stat.mtimeMs);
-    const doc = this.indexer.getNoteDocument(relPath);
-    if (!doc) throw new Error(`Failed saving note: ${relPath}`);
-    this.emitChange();
-    return doc;
+        const stat = fs.statSync(full);
+        this.indexer.upsert(relPath, content, stat.mtimeMs);
+        const doc = this.indexer.getNoteDocument(relPath);
+        if (!doc) throw new Error(`Failed saving note: ${relPath}`);
+        this.emitChange();
+        return doc;
+      });
+
+    this.saveChains.set(relPath, run);
+    return run;
   }
 
   public async createNote(

@@ -296,7 +296,30 @@ class VisualTableWidget extends WidgetType {
   }
 }
 
-// StateField for BLOCK decorations (Inline Images & Multi-line Visual Tables).
+class FrontmatterPillWidget extends WidgetType {
+  constructor(private startPos: number) {
+    super();
+  }
+  eq(other: FrontmatterPillWidget) {
+    return other.startPos === this.startPos;
+  }
+  toDOM(view: EditorView) {
+    const btn = document.createElement('span');
+    btn.className = 'cm-fm-pill';
+    btn.textContent = 'PROPERTIES // CLICK TO EDIT';
+    btn.onmousedown = (e) => {
+      e.preventDefault();
+      view.dispatch({ selection: { anchor: this.startPos } });
+      view.focus();
+    };
+    return btn;
+  }
+  ignoreEvent() {
+    return true;
+  }
+}
+
+// StateField for BLOCK decorations (Collapsed Frontmatter, Inline Images & Multi-line Visual Tables).
 // In CodeMirror 6, block decorations MUST come from a StateField (NOT a ViewPlugin) to avoid runtime exceptions!
 function createBlockWidgetsField(ditherModeRef: React.MutableRefObject<DitherMode>) {
   const buildBlocks = (state: EditorState): DecorationSet => {
@@ -307,6 +330,25 @@ function createBlockWidgetsField(ditherModeRef: React.MutableRefObject<DitherMod
       const selStartLine = doc.lineAt(sel.from).number;
       const selEndLine = doc.lineAt(sel.to).number;
       const lineStates = computeLineStates(doc);
+
+      // 0. Collapse YAML frontmatter into a subtle 1-line pill when cursor is outside frontmatter
+      if (doc.lines >= 3 && lineStates[0]?.inFm) {
+        let fmEndLn = 1;
+        while (fmEndLn + 1 <= doc.lines && lineStates[fmEndLn]?.inFm) {
+          fmEndLn++;
+        }
+        const cursorInFm = selStartLine <= fmEndLn;
+        if (!cursorInFm && doc.line(fmEndLn).text.trim() === '---') {
+          builder.add(
+            doc.line(1).from,
+            doc.line(fmEndLn).to,
+            Decoration.replace({
+              widget: new FrontmatterPillWidget(doc.line(1).from),
+              block: true,
+            })
+          );
+        }
+      }
 
       for (let ln = 1; ln <= doc.lines; ln++) {
         if (lineStates[ln - 1].inFence || lineStates[ln - 1].inFm) continue;
@@ -342,7 +384,40 @@ function createBlockWidgetsField(ditherModeRef: React.MutableRefObject<DitherMod
           continue;
         }
 
-        // 2. Inline Markdown Image ![alt](path) -> block widget right below the image line!
+        // 2. Standalone Inline Markdown Image ![alt](path)
+        const soloImg = /^\s*!\[([^\]]*)\]\(([^)\n]+)\)\s*$/.exec(text);
+        const cursorOnLine = selStartLine <= ln && selEndLine >= ln;
+        if (soloImg) {
+          const alt = soloImg[1];
+          const src = soloImg[2].trim();
+          if (src) {
+            if (!cursorOnLine) {
+              // Hide raw Markdown image syntax when cursor is away from this line
+              builder.add(
+                line.from,
+                line.to,
+                Decoration.replace({
+                  widget: new InlineImageWidget(src, alt, ditherModeRef.current),
+                  block: true,
+                })
+              );
+            } else {
+              // Show editable syntax + live image preview below
+              builder.add(
+                line.to,
+                line.to,
+                Decoration.widget({
+                  widget: new InlineImageWidget(src, alt, ditherModeRef.current),
+                  side: 1,
+                  block: true,
+                })
+              );
+            }
+          }
+          continue;
+        }
+
+        // Inline image mixed with other text on the same line
         const imgRe = /!\[([^\]]*)\]\(([^)\n]+)\)/g;
         let imgMatch: RegExpExecArray | null;
         while ((imgMatch = imgRe.exec(text)) !== null) {
@@ -539,6 +614,22 @@ function createLivePreviewPlugin(
                   priority: 4,
                 });
                 inlineOps.push({ from: end - 2, to: end, deco: Decoration.replace({}), priority: 4 });
+              }
+
+              // *Italic* (single asterisk, non-bold)
+              const italicRe = /(?<!\*)\*([^*\n]+?)\*(?!\*)/g;
+              let iMatch: RegExpExecArray | null;
+              while ((iMatch = italicRe.exec(text)) !== null) {
+                const start = line.from + iMatch.index;
+                const end = start + iMatch[0].length;
+                inlineOps.push({ from: start, to: start + 1, deco: Decoration.replace({}), priority: 5 });
+                inlineOps.push({
+                  from: start + 1,
+                  to: end - 1,
+                  deco: Decoration.mark({ class: 'cm-md-italic' }),
+                  priority: 5,
+                });
+                inlineOps.push({ from: end - 1, to: end, deco: Decoration.replace({}), priority: 5 });
               }
 
               // ~~Strikethrough~~
@@ -750,6 +841,49 @@ export const HybridEditor: React.FC<HybridEditorProps> = ({
       EditorView.lineWrapping,
       keymap.of([
         {
+          key: 'Enter',
+          run: (view) => {
+            if (popupRef.current) return false;
+            const sel = view.state.selection.main;
+            if (!sel.empty) return false;
+            const line = view.state.doc.lineAt(sel.head);
+            const text = line.text;
+            // Only apply smart list continuation when cursor is at/after the list prefix
+            const taskM = /^(\s*[-*]\s+)\[[ xX]\]\s+(.*)$/.exec(text);
+            if (taskM) {
+              if (!taskM[2].trim()) {
+                view.dispatch({ changes: { from: line.from, to: line.to, insert: '' } });
+                return true;
+              }
+              const ins = `\n${taskM[1]}[ ] `;
+              view.dispatch({ changes: { from: sel.head, to: sel.head, insert: ins }, selection: { anchor: sel.head + ins.length } });
+              return true;
+            }
+            const bulletM = /^(\s*[-*]\s+)(.*)$/.exec(text);
+            if (bulletM && !/^(\s*[-*]\s+)\[[ xX]\]/.test(text)) {
+              if (!bulletM[2].trim()) {
+                view.dispatch({ changes: { from: line.from, to: line.to, insert: '' } });
+                return true;
+              }
+              const ins = `\n${bulletM[1]}`;
+              view.dispatch({ changes: { from: sel.head, to: sel.head, insert: ins }, selection: { anchor: sel.head + ins.length } });
+              return true;
+            }
+            const numM = /^(\s*)(\d+)\.\s+(.*)$/.exec(text);
+            if (numM) {
+              if (!numM[3].trim()) {
+                view.dispatch({ changes: { from: line.from, to: line.to, insert: '' } });
+                return true;
+              }
+              const nextNum = Number(numM[2]) + 1;
+              const ins = `\n${numM[1]}${nextNum}. `;
+              view.dispatch({ changes: { from: sel.head, to: sel.head, insert: ins }, selection: { anchor: sel.head + ins.length } });
+              return true;
+            }
+            return false;
+          },
+        },
+        {
           key: 'ArrowDown',
           run: () => {
             if (!popupRef.current) return false;
@@ -882,8 +1016,31 @@ export const HybridEditor: React.FC<HybridEditorProps> = ({
       extensions.push(createLivePreviewPlugin(resolvedTitlesRef, onOpenWikiRef));
     }
 
+    // Place initial cursor cleanly after YAML frontmatter so Properties pill starts collapsed
+    const initLines = note.content.split(/\r?\n/);
+    let initialAnchor = 0;
+    if (initLines[0]?.trim() === '---') {
+      let fmEnd = -1;
+      for (let i = 1; i < Math.min(initLines.length, 40); i++) {
+        if (initLines[i].trim() === '---') {
+          fmEnd = i;
+          break;
+        }
+      }
+      if (fmEnd > 0 && fmEnd + 1 < initLines.length) {
+        let offset = 0;
+        for (let i = 0; i <= fmEnd; i++) {
+          offset += initLines[i].length + 1;
+        }
+        if (offset < note.content.length) {
+          initialAnchor = offset;
+        }
+      }
+    }
+
     const state = EditorState.create({
       doc: note.content,
+      selection: { anchor: initialAnchor },
       extensions,
     });
 
@@ -898,18 +1055,7 @@ export const HybridEditor: React.FC<HybridEditorProps> = ({
       view.destroy();
       viewRef.current = null;
     };
-  }, [note.path, editorMode, defaultDitherMode]);
-
-  useEffect(() => {
-    const view = viewRef.current;
-    if (!view) return;
-    const current = view.state.doc.toString();
-    if (current !== note.content) {
-      view.dispatch({
-        changes: { from: 0, to: current.length, insert: note.content },
-      });
-    }
-  }, [note.content]);
+  }, [note.path, editorMode]);
 
   useEffect(() => {
     if (!jumpToLineRequest || !viewRef.current) return;

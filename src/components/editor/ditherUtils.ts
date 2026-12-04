@@ -134,9 +134,12 @@ export function createHardwareImageDom(
 
   const frame = document.createElement('div');
   frame.className = 'hw-image-frame';
+  frame.title = 'Click image to toggle RAW / BAYER / ATKINSON LCD mode';
 
   const bar = document.createElement('div');
   bar.className = 'hw-image-bar';
+  bar.onmousedown = (e) => e.stopPropagation();
+  bar.onclick = (e) => e.stopPropagation();
 
   const label = document.createElement('span');
   label.textContent = (alt || rawSrc.split('/').pop() || 'IMAGE').toUpperCase().slice(0, 28);
@@ -146,6 +149,31 @@ export function createHardwareImageDom(
 
   const viewport = document.createElement('div');
   viewport.className = 'hw-image-viewport';
+
+  const closeControls = () => {
+    frame.classList.remove('is-controls-open');
+    document.removeEventListener('mousedown', onOutsideClick);
+  };
+
+  const onOutsideClick = (e: MouseEvent) => {
+    if (!frame.contains(e.target as Node)) {
+      closeControls();
+    }
+  };
+
+  frame.onclick = (e) => {
+    e.stopPropagation();
+    const isOpen = frame.classList.toggle('is-controls-open');
+    if (isOpen) {
+      // Close any other open image bars first
+      document.querySelectorAll('.hw-image-frame.is-controls-open').forEach((el) => {
+        if (el !== frame) el.classList.remove('is-controls-open');
+      });
+      document.addEventListener('mousedown', onOutsideClick);
+    } else {
+      document.removeEventListener('mousedown', onOutsideClick);
+    }
+  };
 
   const img = document.createElement('img');
   img.alt = alt;

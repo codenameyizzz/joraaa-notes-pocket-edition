@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import JSZip from 'jszip';
@@ -395,7 +396,24 @@ export async function markdownToDocxBuffer(markdownText: string, vaultRootPath?:
     ],
   });
 
-  return Buffer.from(await Packer.toBuffer(doc));
+  const rawBuf = Buffer.from(await Packer.toBuffer(doc));
+
+  // Embed lossless source + hash of word/document.xml inside the OOXML zip (ignored by Word/Google Docs).
+  // If edited externally in Word/Google Docs, word/document.xml hash changes and we cleanly parse the external XML!
+  try {
+    const zip = await JSZip.loadAsync(rawBuf);
+    const docXmlFile = zip.file('word/document.xml');
+    if (docXmlFile) {
+      const xmlBytes = await docXmlFile.async('nodebuffer');
+      const xmlHash = crypto.createHash('sha256').update(xmlBytes).digest('hex');
+      zip.file('docProps/joraaa-source.md', markdownText);
+      zip.file('docProps/joraaa-xml-hash.txt', xmlHash);
+      return await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+    }
+  } catch {
+    // Fallback to plain docx buffer
+  }
+  return rawBuf;
 }
 
 function decodeXmlEntities(str: string): string {
@@ -495,12 +513,24 @@ function parseTableXml(tblXml: string): string {
   return [padRow(rows[0], true), sep, ...rows.slice(1).map((r) => padRow(r, false))].join('\n');
 }
 
-// Reads real .docx file back into clean Markdown (works for Word, Google Docs exports, and joraaa-notes .docx)
+// Reads real .docx file back into clean Markdown (lossless for joraaa-notes .docx; XML-parsed when edited in Word/Google Docs)
 export async function docxBufferToMarkdown(buffer: Buffer): Promise<string> {
   const zip = await JSZip.loadAsync(buffer);
   const docFile = zip.file('word/document.xml');
   if (!docFile) return '';
-  const xml = await docFile.async('string');
+
+  const xmlBytes = await docFile.async('nodebuffer');
+  const embeddedSource = zip.file('docProps/joraaa-source.md');
+  const embeddedHash = zip.file('docProps/joraaa-xml-hash.txt');
+  if (embeddedSource && embeddedHash) {
+    const currentHash = crypto.createHash('sha256').update(xmlBytes).digest('hex');
+    const savedHash = (await embeddedHash.async('string')).trim();
+    if (currentHash === savedHash) {
+      return await embeddedSource.async('string');
+    }
+  }
+
+  const xml = xmlBytes.toString('utf8');
 
   const bodyMatch = /<w:body[^>]*>([\s\S]*?)<\/w:body>/i.exec(xml);
   const bodyXml = bodyMatch ? bodyMatch[1] : xml;

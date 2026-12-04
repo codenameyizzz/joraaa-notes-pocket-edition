@@ -15,8 +15,10 @@ export const HardwareImage: React.FC<HardwareImageProps> = ({
   isCover = false,
 }) => {
   const [mode, setMode] = useState<DitherMode>(defaultMode);
+  const [controlsOpen, setControlsOpen] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [failed, setFailed] = useState(false);
+  const frameRef = useRef<HTMLDivElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -41,14 +43,30 @@ export const HardwareImage: React.FC<HardwareImageProps> = ({
     try {
       renderDitheredToCanvas(imgRef.current, canvasRef.current, mode, isCover ? 640 : 540, isCover ? 156 : 220);
     } catch {
-      // Fallback safely to raw image if canvas read ever fails
       setMode('raw');
     }
   }, [loaded, mode, isCover, resolvedSrc]);
 
+  // Dismiss controls automatically when user clicks outside the image
+  useEffect(() => {
+    if (!controlsOpen) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (frameRef.current && !frameRef.current.contains(e.target as Node)) {
+        setControlsOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocDown);
+    return () => document.removeEventListener('mousedown', onDocDown);
+  }, [controlsOpen]);
+
   return (
-    <div className={`hw-image-frame ${isCover ? 'hw-image-frame--cover' : ''}`}>
-      <div className="hw-image-bar">
+    <div
+      ref={frameRef}
+      className={`hw-image-frame ${isCover ? 'hw-image-frame--cover' : ''} ${controlsOpen ? 'is-controls-open' : ''}`}
+      onClick={() => setControlsOpen((v) => !v)}
+      title="Click image to toggle RAW / BAYER / ATKINSON LCD display mode"
+    >
+      <div className="hw-image-bar" onClick={(e) => e.stopPropagation()}>
         <span>{isCover ? `COVER // ${src.split('/').pop()?.toUpperCase()}` : alt.toUpperCase()}</span>
         <div className="hw-image-modes">
           {(['raw', 'bayer', 'atkinson'] as DitherMode[]).map((m) => (

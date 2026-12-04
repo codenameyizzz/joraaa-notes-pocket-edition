@@ -71,6 +71,8 @@ export const App: React.FC = () => {
   const [jumpToLineRequest, setJumpToLineRequest] = useState<{ line: number; seq: number } | null>(null);
 
   const saveTimerRef = useRef<number | null>(null);
+  const pendingContentRef = useRef<{ path: string; content: string } | null>(null);
+  const editSeqRef = useRef(0);
   const activePathRef = useRef<string | null>(null);
   activePathRef.current = activeNote?.path ?? null;
 
@@ -83,11 +85,49 @@ export const App: React.FC = () => {
       window.clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
     }
+    pendingContentRef.current = null;
+  }, []);
+
+  const flushPendingSave = useCallback(async () => {
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    const pending = pendingContentRef.current;
+    if (!pending) return;
+    pendingContentRef.current = null;
+    const capturedSeq = editSeqRef.current;
+    setSaveState('SAVING');
+    try {
+      const updated = await window.nt01.vault.saveNote(pending.path, pending.content);
+      if (activePathRef.current === pending.path) {
+        // NEVER overwrite live editor content with stale async save response -> prevents cursor jumps & lost Enter!
+        setActiveNote((prev) => {
+          if (!prev || prev.path !== updated.path) return prev;
+          return {
+            ...prev,
+            title: updated.title,
+            tags: updated.tags,
+            wordCount: updated.wordCount,
+            cover: updated.cover,
+            updatedAt: updated.updatedAt,
+            outline: updated.outline,
+            outgoingLinks: updated.outgoingLinks,
+            backlinks: updated.backlinks,
+          };
+        });
+      }
+      if (editSeqRef.current === capturedSeq) {
+        setSaveState('SAVED');
+      }
+    } catch (err) {
+      console.error('Save error:', err);
+    }
   }, []);
 
   const openNote = useCallback(
     async (relPath: string) => {
-      cancelPendingSave();
+      await flushPendingSave();
       try {
         const doc = await window.nt01.vault.readNote(relPath);
         setActiveNote(doc);
@@ -97,7 +137,7 @@ export const App: React.FC = () => {
         console.error('Failed to open note:', err);
       }
     },
-    [cancelPendingSave]
+    [flushPendingSave]
   );
 
   useEffect(() => {
@@ -159,25 +199,23 @@ export const App: React.FC = () => {
     };
   }, [openNote]);
 
-  const handleContentChange = useCallback((nextContent: string) => {
-    const targetPath = activePathRef.current;
-    if (!targetPath) return;
+  const handleContentChange = useCallback(
+    (nextContent: string) => {
+      const targetPath = activePathRef.current;
+      if (!targetPath) return;
 
-    setSaveState('MODIFIED');
-    if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
-    saveTimerRef.current = window.setTimeout(async () => {
-      setSaveState('SAVING');
-      try {
-        const updated = await window.nt01.vault.saveNote(targetPath, nextContent);
-        if (activePathRef.current === targetPath) {
-          setActiveNote(updated);
-        }
-        setSaveState('SAVED');
-      } catch (err) {
-        console.error('Save error:', err);
-      }
-    }, 350);
-  }, []);
+      editSeqRef.current += 1;
+      pendingContentRef.current = { path: targetPath, content: nextContent };
+      setSaveState('MODIFIED');
+
+      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+      const delay = targetPath.toLowerCase().endsWith('.docx') ? 600 : 350;
+      saveTimerRef.current = window.setTimeout(() => {
+        void flushPendingSave();
+      }, delay);
+    },
+    [flushPendingSave]
+  );
 
   const handleCreateNote = useCallback(
     async (folderRelPath: string, title: string, format: NoteFileFormat = 'md') => {
@@ -324,9 +362,12 @@ export const App: React.FC = () => {
       } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'g') {
         e.preventDefault();
         setViewMode((m) => (m === 'graph' ? 'editor' : 'graph'));
+      } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        void flushPendingSave();
       } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 's') {
         e.preventDefault();
-        void handleSyncNow();
+        void flushPendingSave().then(() => handleSyncNow());
       } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'e') {
         e.preventDefault();
         if (activePathRef.current) setExportOpen(true);
@@ -334,7 +375,7 @@ export const App: React.FC = () => {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleCreateNote, handleSyncNow]);
+  }, [handleCreateNote, handleSyncNow, flushPendingSave]);
 
   const paletteCommands: PaletteCommand[] = useMemo(
     () => [

@@ -409,7 +409,7 @@
   font-size: 12px;
 }
 
-/* Hardware Image Widget (Cover & Inline Markdown Images with RAW / BAYER / ATKINSON Dither Toggle) */
+/* Hardware Image Widget (Clean frame by default; RAW / BAYER / ATKIN toolbar appears ONLY when image is clicked) */
 .hw-image-frame {
   display: inline-flex;
   flex-direction: column;
@@ -417,8 +417,14 @@
   margin: 8px 0;
   border: 2px solid var(--shell-ink);
   background: var(--lcd-bezel);
-  padding: 4px;
+  padding: 2px;
   box-shadow: 4px 4px 0 var(--paper-rule);
+  position: relative;
+  cursor: pointer;
+}
+
+.hw-image-frame.is-controls-open {
+  border-color: var(--accent);
 }
 
 .hw-image-frame--cover {
@@ -428,14 +434,25 @@
 }
 
 .hw-image-bar {
-  display: flex;
+  display: none;
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  left: 6px;
+  z-index: 5;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 2px 4px 6px 4px;
+  padding: 4px 6px;
+  background: var(--lcd-bezel);
+  border: 2px solid var(--shell-ink);
   color: var(--shell-hi);
   font-family: var(--font-chrome);
   font-size: 10px;
+}
+
+.hw-image-frame.is-controls-open .hw-image-bar {
+  display: flex;
 }
 
 .hw-image-modes {
@@ -461,7 +478,6 @@
 
 .hw-image-viewport {
   background: var(--lcd-0);
-  border: 2px solid var(--shell-ink);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -476,6 +492,26 @@
   max-height: 256px;
   object-fit: contain;
   image-rendering: pixelated;
+}
+
+/* Collapsed YAML frontmatter pill in Live Preview */
+.cm-fm-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  margin-bottom: 6px;
+  background: var(--paper-subtle);
+  border: 2px solid var(--paper-rule);
+  color: var(--paper-muted);
+  font-family: var(--font-chrome);
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.cm-fm-pill:hover {
+  border-color: var(--shell-ink);
+  color: var(--shell-ink);
 }
 
 /* Slash Command & Wiki-Link Floating Pixel Menu */
