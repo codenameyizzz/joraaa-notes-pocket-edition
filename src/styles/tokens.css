@@ -1,0 +1,113 @@
+/* NT-01 Field Pad — Hardware Design Tokens (Strict 2px = 1 Logical Pixel Grid) */
+/* Zero border-radius, zero blur/glow, zero glassmorphism, zero mixels */
+
+:root {
+  /* Logical Pixel Unit */
+  --px: 2px;
+  --px2: 4px;
+  --px3: 6px;
+  --px4: 8px;
+  --px6: 12px;
+  --px8: 16px;
+
+  /* 1. Casing Shell (Warm Matte ABS) */
+  --shell-hi: #f2efe9;
+  --shell-base: #ddd7cb;
+  --shell-mid: #c6bfb1;
+  --shell-shadow: #7f786c;
+  --shell-ink: #24211e;
+
+  /* 2. Status Strip / LCD Panel (4-Tone Reflective Olive) */
+  --lcd-bezel: #383530;
+  --lcd-0: #c5cca8;
+  --lcd-1: #8e9b72;
+  --lcd-2: #4c5941;
+  --lcd-3: #1e281c;
+
+  /* 3. Writing Canvas (Warm E-Ink Paper) */
+  --paper-bg: #f4f0e6;
+  --paper-subtle: #eae4d6;
+  --paper-rule: #cfc8b8;
+  --paper-ink: #24211e;
+  --paper-muted: #6b655b;
+
+  /* 4. Single Mechanical Accent (Braun Orange) */
+  --accent: #e05a2b;
+  --accent-hi: #f4855d;
+  --accent-dark: #a63d19;
+
+  /* Typography — 100% Local Bundled */
+  --font-chrome: 'Silkscreen', monospace;
+  --font-editor-mono: 'IBM Plex Mono', monospace;
+  --font-editor-bitmap: 'DotGothic16', monospace;
+  --font-editor: var(--font-editor-mono);
+
+  /* Fixed Hardware Dimensions (all even integers) */
+  --bezel-height: 36px;
+  --deckbar-height: 36px;
+  --statusbar-height: 28px;
+  --sidebar-width: 244px;
+  --inspector-width: 244px;
+}
+
+:root[data-editor-font='bitmap'] {
+  --font-editor: var(--font-editor-bitmap);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  border-radius: 0 !important;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: transparent;
+  color: var(--shell-ink);
+  font-family: var(--font-chrome);
+  font-size: 10px;
+  -webkit-font-smoothing: none;
+  image-rendering: pixelated;
+  user-select: none;
+}
+
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
+  border-radius: 0;
+  outline: none;
+}
+
+/* Crisp Pixel Scrollbars (strict 2px grid) */
+::-webkit-scrollbar {
+  width: 12px;
+  height: 12px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--shell-mid);
+  border-left: 2px solid var(--shell-shadow);
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--shell-base);
+  border: 2px solid var(--shell-ink);
+  box-shadow: inset 2px 2px 0 var(--shell-hi), inset -2px -2px 0 var(--shell-shadow);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--shell-hi);
+}
+
+::-webkit-scrollbar-corner {
+  background: var(--shell-mid);
+}

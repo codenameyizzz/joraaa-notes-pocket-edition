@@ -1,0 +1,19 @@
+appId: com.joraaa.notes
+productName: joraaa-notes
+directories:
+  output: release
+  buildResources: build
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - package.json
+win:
+  icon: build/icon.ico
+  target:
+    - target: portable
+      arch:
+        - x64
+portable:
+  artifactName: joraaa-notes-Portable-${version}.exe
+compression: normal
+npmRebuild: false

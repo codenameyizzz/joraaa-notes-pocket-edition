@@ -1,0 +1,1177 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { EditorState, RangeSetBuilder, StateField } from '@codemirror/state';
+import {
+  Decoration,
+  DecorationSet,
+  EditorView,
+  ViewPlugin,
+  ViewUpdate,
+  WidgetType,
+  keymap,
+} from '@codemirror/view';
+import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
+import { search, searchKeymap } from '@codemirror/search';
+import { markdown } from '@codemirror/lang-markdown';
+import { NoteDocument, NoteMeta } from '../../../shared/types';
+import { PixelIcon } from '../icons/PixelIcon';
+import { TableBuilderModal } from '../modals/TableBuilderModal';
+import { createHardwareImageDom, DitherMode } from './ditherUtils';
+import { HardwareImage } from './HardwareImage';
+
+interface HybridEditorProps {
+  note: NoteDocument;
+  allNotes: NoteMeta[];
+  editorMode: 'live' | 'source';
+  defaultDitherMode: DitherMode;
+  jumpToLineRequest: { line: number; seq: number } | null;
+  onChangeContent: (content: string) => void;
+  onRenameNote: (newTitle: string) => Promise<void>;
+  onOpenWikiLink: (target: string) => void;
+  onClickTag: (tag: string) => void;
+  onCursorChange: (line: number, col: number) => void;
+}
+
+interface SlashItem {
+  id: string;
+  label: string;
+  hint: string;
+  insert: string | 'PICK_IMAGE' | 'OPEN_TABLE_BUILDER' | 'DATE_NOW' | 'TIME_NOW';
+}
+
+const SLASH_COMMANDS: SlashItem[] = [
+  { id: 'h1', label: 'Heading 1', hint: '# ', insert: '# ' },
+  { id: 'h2', label: 'Heading 2', hint: '## ', insert: '## ' },
+  { id: 'h3', label: 'Heading 3', hint: '### ', insert: '### ' },
+  { id: 'todo', label: 'Checklist / To-Do', hint: '- [ ]', insert: '- [ ] ' },
+  { id: 'table', label: 'Visual Table Builder...', hint: 'GRID', insert: 'OPEN_TABLE_BUILDER' },
+  { id: 'callout', label: 'Callout Note', hint: '[!NOTE]', insert: '> [!NOTE] ' },
+  { id: 'tip', label: 'Callout Tip', hint: '[!TIP]', insert: '> [!TIP] ' },
+  { id: 'warn', label: 'Callout Warning', hint: '[!WARN]', insert: '> [!WARN] ' },
+  {
+    id: 'toggle',
+    label: 'Toggle / Collapsible Block',
+    hint: '[!TOGGLE]',
+    insert: '> [!TOGGLE] Judul Toggle\n> Isi detail di sini...\n',
+  },
+  { id: 'quote', label: 'Blockquote', hint: '> ', insert: '> ' },
+  { id: 'code', label: 'Code Block', hint: '```', insert: '```ts\n\n```' },
+  { id: 'divider', label: 'Horizontal Divider', hint: '---', insert: '---\n' },
+  { id: 'image', label: 'Insert Image (Ditherable)', hint: 'IMG', insert: 'PICK_IMAGE' },
+  { id: 'date', label: 'Insert Today Date', hint: 'YYYY-MM-DD', insert: 'DATE_NOW' },
+  { id: 'time', label: 'Insert Current Time', hint: 'HH:MM', insert: 'TIME_NOW' },
+];
+
+function parseTableCells(line: string): string[] {
+  return line
+    .trim()
+    .replace(/^\|/, '')
+    .replace(/\|$/, '')
+    .split('|')
+    .map((c) => c.trim());
+}
+
+function isTableSepLine(line: string): boolean {
+  return /^\|?(\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?$/.test(line.trim());
+}
+
+function computeLineStates(doc: EditorState['doc']): Array<{ inFence: boolean; inFm: boolean }> {
+  let inFrontmatter = false;
+  let frontmatterDone = false;
+  let inFence = false;
+  const lineStates: Array<{ inFence: boolean; inFm: boolean }> = [];
+
+  for (let ln = 1; ln <= doc.lines; ln++) {
+    const text = doc.line(ln).text.trim();
+    if (ln === 1 && text === '---') {
+      inFrontmatter = true;
+      lineStates.push({ inFence: false, inFm: true });
+      continue;
+    }
+    if (inFrontmatter && !frontmatterDone) {
+      lineStates.push({ inFence: false, inFm: true });
+      if (text === '---') {
+        inFrontmatter = false;
+        frontmatterDone = true;
+      }
+      continue;
+    }
+    if (/^```/.test(text)) {
+      lineStates.push({ inFence: true, inFm: false });
+      inFence = !inFence;
+      continue;
+    }
+    lineStates.push({ inFence, inFm: false });
+  }
+  return lineStates;
+}
+
+class CheckboxWidget extends WidgetType {
+  constructor(
+    private checked: boolean,
+    private pos: number
+  ) {
+    super();
+  }
+
+  eq(other: CheckboxWidget) {
+    return other.checked === this.checked && other.pos === this.pos;
+  }
+
+  toDOM(view: EditorView) {
+    const box = document.createElement('span');
+    box.className = `cm-pixel-checkbox ${this.checked ? 'is-checked' : ''}`;
+    box.title = 'Toggle task';
+    if (this.checked) {
+      const tick = document.createElement('span');
+      tick.className = 'cm-pixel-checkbox-tick';
+      box.appendChild(tick);
+    }
+    box.onmousedown = (e) => {
+      e.preventDefault();
+      const next = this.checked ? '[ ]' : '[x]';
+      view.dispatch({
+        changes: { from: this.pos, to: this.pos + 3, insert: next },
+      });
+    };
+    return box;
+  }
+
+  ignoreEvent() {
+    return true;
+  }
+}
+
+class DividerWidget extends WidgetType {
+  toDOM() {
+    const el = document.createElement('span');
+    el.className = 'cm-md-hr-widget';
+    return el;
+  }
+}
+
+class CalloutBadgeWidget extends WidgetType {
+  constructor(private kind: string) {
+    super();
+  }
+  eq(other: CalloutBadgeWidget) {
+    return other.kind === this.kind;
+  }
+  toDOM() {
+    const span = document.createElement('span');
+    span.className = 'cm-md-callout-badge';
+    span.textContent = this.kind.toUpperCase();
+    return span;
+  }
+}
+
+class WikiLinkWidget extends WidgetType {
+  constructor(
+    private target: string,
+    private label: string,
+    private resolved: boolean,
+    private onOpen: (target: string) => void
+  ) {
+    super();
+  }
+
+  eq(other: WikiLinkWidget) {
+    return other.target === this.target && other.label === this.label && other.resolved === this.resolved;
+  }
+
+  toDOM() {
+    const span = document.createElement('span');
+    span.className = `cm-wikilink ${this.resolved ? '' : 'is-unresolved'}`;
+    span.textContent = this.label;
+    span.title = this.resolved ? `Open [[${this.target}]]` : `Create [[${this.target}]]`;
+    span.onmousedown = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.onOpen(this.target);
+    };
+    return span;
+  }
+
+  ignoreEvent() {
+    return true;
+  }
+}
+
+class InlineImageWidget extends WidgetType {
+  constructor(
+    private src: string,
+    private alt: string,
+    private ditherMode: DitherMode
+  ) {
+    super();
+  }
+
+  eq(other: InlineImageWidget) {
+    return other.src === this.src && other.alt === this.alt && other.ditherMode === this.ditherMode;
+  }
+
+  toDOM() {
+    return createHardwareImageDom(this.src, this.alt, this.ditherMode);
+  }
+
+  ignoreEvent() {
+    return true;
+  }
+}
+
+class VisualTableWidget extends WidgetType {
+  constructor(
+    private headers: string[],
+    private aligns: string[],
+    private rows: string[][],
+    private startPos: number
+  ) {
+    super();
+  }
+
+  eq(other: VisualTableWidget) {
+    return (
+      other.startPos === this.startPos &&
+      JSON.stringify(other.headers) === JSON.stringify(this.headers) &&
+      JSON.stringify(other.rows) === JSON.stringify(this.rows)
+    );
+  }
+
+  toDOM(view: EditorView) {
+    const wrap = document.createElement('div');
+    wrap.className = 'cm-visual-table-wrap';
+
+    const bar = document.createElement('div');
+    bar.className = 'cm-visual-table-bar';
+    const titleSpan = document.createElement('span');
+    titleSpan.textContent = `TABLE (${this.rows.length}×${this.headers.length})`;
+    const editHint = document.createElement('span');
+    editHint.textContent = 'CLICK TO EDIT';
+    editHint.style.color = 'var(--accent)';
+    bar.appendChild(titleSpan);
+    bar.appendChild(editHint);
+    wrap.appendChild(bar);
+
+    const table = document.createElement('table');
+    table.className = 'cm-visual-table';
+
+    const thead = document.createElement('thead');
+    const htr = document.createElement('tr');
+    this.headers.forEach((h, idx) => {
+      const th = document.createElement('th');
+      th.style.textAlign = this.aligns[idx] || 'left';
+      th.textContent = h.replace(/`/g, '').replace(/\*\*/g, '');
+      htr.appendChild(th);
+    });
+    thead.appendChild(htr);
+    table.appendChild(thead);
+
+    const tbody = document.createElement('tbody');
+    this.rows.forEach((r) => {
+      const tr = document.createElement('tr');
+      this.headers.forEach((_, idx) => {
+        const td = document.createElement('td');
+        td.style.textAlign = this.aligns[idx] || 'left';
+        td.textContent = (r[idx] || '').replace(/`/g, '').replace(/\*\*/g, '');
+        tr.appendChild(td);
+      });
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    wrap.appendChild(table);
+
+    wrap.onmousedown = (e) => {
+      e.preventDefault();
+      view.dispatch({
+        selection: { anchor: this.startPos },
+        effects: EditorView.scrollIntoView(this.startPos, { y: 'center' }),
+      });
+      view.focus();
+    };
+
+    return wrap;
+  }
+
+  ignoreEvent() {
+    return true;
+  }
+}
+
+// StateField for BLOCK decorations (Inline Images & Multi-line Visual Tables).
+// In CodeMirror 6, block decorations MUST come from a StateField (NOT a ViewPlugin) to avoid runtime exceptions!
+function createBlockWidgetsField(ditherModeRef: React.MutableRefObject<DitherMode>) {
+  const buildBlocks = (state: EditorState): DecorationSet => {
+    try {
+      const builder = new RangeSetBuilder<Decoration>();
+      const doc = state.doc;
+      const sel = state.selection.main;
+      const selStartLine = doc.lineAt(sel.from).number;
+      const selEndLine = doc.lineAt(sel.to).number;
+      const lineStates = computeLineStates(doc);
+
+      for (let ln = 1; ln <= doc.lines; ln++) {
+        if (lineStates[ln - 1].inFence || lineStates[ln - 1].inFm) continue;
+        const line = doc.line(ln);
+        const text = line.text;
+
+        // 1. Multi-line Markdown Table -> single block replace widget when selection is outside the table
+        if (/^\s*\|.+\|\s*$/.test(text) && ln + 1 <= doc.lines && isTableSepLine(doc.line(ln + 1).text)) {
+          const headers = parseTableCells(text);
+          const aligns = parseTableCells(doc.line(ln + 1).text).map((c) =>
+            c.startsWith(':') && c.endsWith(':') ? 'center' : c.endsWith(':') ? 'right' : 'left'
+          );
+          const rows: string[][] = [];
+          let endLn = ln + 1;
+          while (endLn + 1 <= doc.lines && /^\s*\|.+\|\s*$/.test(doc.line(endLn + 1).text)) {
+            endLn++;
+            rows.push(parseTableCells(doc.line(endLn).text));
+          }
+
+          const cursorInTable = selStartLine <= endLn && selEndLine >= ln;
+          if (!cursorInTable) {
+            const endPos = doc.line(endLn).to;
+            builder.add(
+              line.from,
+              endPos,
+              Decoration.replace({
+                widget: new VisualTableWidget(headers, aligns, rows, line.from),
+                block: true,
+              })
+            );
+          }
+          ln = endLn;
+          continue;
+        }
+
+        // 2. Inline Markdown Image ![alt](path) -> block widget right below the image line!
+        const imgRe = /!\[([^\]]*)\]\(([^)\n]+)\)/g;
+        let imgMatch: RegExpExecArray | null;
+        while ((imgMatch = imgRe.exec(text)) !== null) {
+          const alt = imgMatch[1];
+          const src = imgMatch[2].trim();
+          if (src) {
+            builder.add(
+              line.to,
+              line.to,
+              Decoration.widget({
+                widget: new InlineImageWidget(src, alt, ditherModeRef.current),
+                side: 1,
+                block: true,
+              })
+            );
+          }
+        }
+      }
+
+      return builder.finish();
+    } catch {
+      return Decoration.none;
+    }
+  };
+
+  return StateField.define<DecorationSet>({
+    create(state) {
+      return buildBlocks(state);
+    },
+    update(decos, tr) {
+      if (tr.docChanged || tr.selection) {
+        return buildBlocks(tr.state);
+      }
+      return decos;
+    },
+    provide: (f) => EditorView.decorations.from(f),
+  });
+}
+
+// ViewPlugin strictly for NON-BLOCK line & inline decorations (overlap-safe & guaranteed sorted)
+function createLivePreviewPlugin(
+  resolvedTitlesRef: React.MutableRefObject<Set<string>>,
+  onOpenWikiRef: React.MutableRefObject<(target: string) => void>
+) {
+  return ViewPlugin.fromClass(
+    class {
+      decorations: DecorationSet;
+
+      constructor(view: EditorView) {
+        this.decorations = this.buildDecorations(view);
+      }
+
+      update(update: ViewUpdate) {
+        if (update.docChanged || update.selectionSet || update.viewportChanged) {
+          this.decorations = this.buildDecorations(update.view);
+        }
+      }
+
+      buildDecorations(view: EditorView): DecorationSet {
+        try {
+          const builder = new RangeSetBuilder<Decoration>();
+          const doc = view.state.doc;
+          const activeLineNum = doc.lineAt(view.state.selection.main.head).number;
+          const lineStates = computeLineStates(doc);
+
+          for (let ln = 1; ln <= doc.lines; ln++) {
+            const line = doc.line(ln);
+            const text = line.text;
+            const isCursorLine = ln === activeLineNum;
+            const st = lineStates[ln - 1];
+
+            if (st.inFm) {
+              builder.add(line.from, line.from, Decoration.line({ class: 'cm-md-syntax' }));
+              continue;
+            }
+
+            if (st.inFence) {
+              builder.add(line.from, line.from, Decoration.line({ class: 'cm-md-code-line' }));
+              continue;
+            }
+
+            // Emit at most one line decoration first (startSide = -1e9 -> must precede all inline decos at line.from)
+            let lineClass = '';
+            const hMatch = /^(#{1,3})\s+/.exec(text);
+            const calloutMatch = /^>\s*\[!(NOTE|TIP|WARN|IMPORTANT|INFO|TOGGLE|QUOTE)\]\s*/i.exec(text);
+
+            if (hMatch) {
+              lineClass = `cm-md-h${hMatch[1].length}`;
+            } else if (calloutMatch || /^>\s?/.test(text)) {
+              lineClass = 'cm-md-callout-line';
+            } else if (/^\s*\|.+\|\s*$/.test(text)) {
+              lineClass = 'cm-md-table-line';
+            }
+
+            if (lineClass) {
+              builder.add(line.from, line.from, Decoration.line({ class: lineClass }));
+            }
+
+            // Full-line horizontal rule replace (non-block inline span)
+            if (!isCursorLine && /^\s*(?:---|___|\*\*\*)\s*$/.test(text) && line.to > line.from) {
+              builder.add(line.from, line.to, Decoration.replace({ widget: new DividerWidget() }));
+              continue;
+            }
+
+            // Collect non-overlapping inline decorations for this line
+            const inlineOps: Array<{ from: number; to: number; deco: Decoration; priority: number }> = [];
+
+            if (hMatch && !isCursorLine) {
+              inlineOps.push({
+                from: line.from,
+                to: line.from + hMatch[0].length,
+                deco: Decoration.replace({}),
+                priority: 1,
+              });
+            }
+
+            if (calloutMatch && !isCursorLine) {
+              inlineOps.push({
+                from: line.from,
+                to: line.from + calloutMatch[0].length,
+                deco: Decoration.replace({ widget: new CalloutBadgeWidget(calloutMatch[1]) }),
+                priority: 1,
+              });
+            }
+
+            // Interactive checklist
+            const taskMatch = /^(\s*[-*]\s+)(\[[ xX]\])(\s*)/.exec(text);
+            if (taskMatch) {
+              const boxStart = line.from + taskMatch[1].length;
+              const isChecked = taskMatch[2].toLowerCase() === '[x]';
+              inlineOps.push({
+                from: line.from,
+                to: boxStart + 3,
+                deco: Decoration.replace({ widget: new CheckboxWidget(isChecked, boxStart) }),
+                priority: 1,
+              });
+              if (isChecked && boxStart + 3 < line.to) {
+                inlineOps.push({
+                  from: boxStart + 3,
+                  to: line.to,
+                  deco: Decoration.mark({ class: 'cm-md-task-done' }),
+                  priority: 5,
+                });
+              }
+            }
+
+            if (!isCursorLine) {
+              // Inline code first (highest priority so markers inside `...` are ignored)
+              const codeRe = /`([^`]+)`/g;
+              let cMatch: RegExpExecArray | null;
+              while ((cMatch = codeRe.exec(text)) !== null) {
+                const start = line.from + cMatch.index;
+                const end = start + cMatch[0].length;
+                inlineOps.push({ from: start, to: start + 1, deco: Decoration.replace({}), priority: 2 });
+                inlineOps.push({
+                  from: start + 1,
+                  to: end - 1,
+                  deco: Decoration.mark({ class: 'cm-md-inline-code' }),
+                  priority: 2,
+                });
+                inlineOps.push({ from: end - 1, to: end, deco: Decoration.replace({}), priority: 2 });
+              }
+
+              // Wiki-links [[Target]] or [[Target|Alias]]
+              const wikiRe = /\[\[([^\]|`[\n]+?)(?:\|([^\]\n]+))?\]\]/g;
+              let wMatch: RegExpExecArray | null;
+              while ((wMatch = wikiRe.exec(text)) !== null) {
+                const start = line.from + wMatch.index;
+                const end = start + wMatch[0].length;
+                const target = wMatch[1].trim();
+                const label = (wMatch[2] || target).trim();
+                const isResolved = resolvedTitlesRef.current.has(target.toLowerCase());
+                inlineOps.push({
+                  from: start,
+                  to: end,
+                  deco: Decoration.replace({
+                    widget: new WikiLinkWidget(target, label, isResolved, (t) => onOpenWikiRef.current(t)),
+                  }),
+                  priority: 3,
+                });
+              }
+
+              // **Bold**
+              const boldRe = /\*\*([^*]+)\*\*/g;
+              let bMatch: RegExpExecArray | null;
+              while ((bMatch = boldRe.exec(text)) !== null) {
+                const start = line.from + bMatch.index;
+                const end = start + bMatch[0].length;
+                inlineOps.push({ from: start, to: start + 2, deco: Decoration.replace({}), priority: 4 });
+                inlineOps.push({
+                  from: start + 2,
+                  to: end - 2,
+                  deco: Decoration.mark({ class: 'cm-md-bold' }),
+                  priority: 4,
+                });
+                inlineOps.push({ from: end - 2, to: end, deco: Decoration.replace({}), priority: 4 });
+              }
+
+              // ~~Strikethrough~~
+              const strikeRe = /~~([^~]+)~~/g;
+              let sMatch: RegExpExecArray | null;
+              while ((sMatch = strikeRe.exec(text)) !== null) {
+                const start = line.from + sMatch.index;
+                const end = start + sMatch[0].length;
+                inlineOps.push({ from: start, to: start + 2, deco: Decoration.replace({}), priority: 4 });
+                inlineOps.push({
+                  from: start + 2,
+                  to: end - 2,
+                  deco: Decoration.mark({ class: 'cm-md-strike' }),
+                  priority: 4,
+                });
+                inlineOps.push({ from: end - 2, to: end, deco: Decoration.replace({}), priority: 4 });
+              }
+
+              // ==Highlight==
+              const hiRe = /==([^=]+)==/g;
+              let hiMatch: RegExpExecArray | null;
+              while ((hiMatch = hiRe.exec(text)) !== null) {
+                const start = line.from + hiMatch.index;
+                const end = start + hiMatch[0].length;
+                inlineOps.push({ from: start, to: start + 2, deco: Decoration.replace({}), priority: 4 });
+                inlineOps.push({
+                  from: start + 2,
+                  to: end - 2,
+                  deco: Decoration.mark({ class: 'cm-md-highlight' }),
+                  priority: 4,
+                });
+                inlineOps.push({ from: end - 2, to: end, deco: Decoration.replace({}), priority: 4 });
+              }
+            }
+
+            // Inline #tags highlight
+            const tagRe = /(?:^|[\s(])(#[a-zA-Z][a-zA-Z0-9_/-]{0,36})/g;
+            let tMatch: RegExpExecArray | null;
+            while ((tMatch = tagRe.exec(text)) !== null) {
+              const offsetInMatch = tMatch[0].indexOf('#');
+              const start = line.from + tMatch.index + offsetInMatch;
+              const end = start + tMatch[1].length;
+              if (!/^[0-9a-fA-F]{3,8}$/.test(tMatch[1].slice(1))) {
+                inlineOps.push({
+                  from: start,
+                  to: end,
+                  deco: Decoration.mark({ class: 'cm-inline-tag' }),
+                  priority: 5,
+                });
+              }
+            }
+
+            // Sort strictly by from asc, then priority asc, then to asc, and skip overlapping ranges cleanly
+            inlineOps.sort((a, b) => a.from - b.from || a.priority - b.priority || a.to - b.to);
+            let cursorEnd = line.from;
+            for (const op of inlineOps) {
+              if (op.to <= op.from) continue;
+              if (op.from < cursorEnd) continue; // strictly non-overlapping -> NEVER violates RangeSetBuilder order!
+              builder.add(op.from, op.to, op.deco);
+              cursorEnd = op.to;
+            }
+          }
+
+          return builder.finish();
+        } catch {
+          return Decoration.none;
+        }
+      }
+    },
+    {
+      decorations: (v) => v.decorations,
+    }
+  );
+}
+
+export const HybridEditor: React.FC<HybridEditorProps> = ({
+  note,
+  allNotes,
+  editorMode,
+  defaultDitherMode,
+  jumpToLineRequest,
+  onChangeContent,
+  onRenameNote,
+  onOpenWikiLink,
+  onClickTag,
+  onCursorChange,
+}) => {
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const viewRef = useRef<EditorView | null>(null);
+  const [titleDraft, setTitleDraft] = useState(note.title);
+  const [tableModalOpen, setTableModalOpen] = useState(false);
+
+  const [popup, setPopup] = useState<{
+    kind: 'slash' | 'wiki';
+    from: number;
+    to: number;
+    query: string;
+    x: number;
+    y: number;
+    selectedIdx: number;
+  } | null>(null);
+
+  const popupRef = useRef(popup);
+  popupRef.current = popup;
+
+  const onChangeRef = useRef(onChangeContent);
+  onChangeRef.current = onChangeContent;
+  const onOpenWikiRef = useRef(onOpenWikiLink);
+  onOpenWikiRef.current = onOpenWikiLink;
+  const onCursorRef = useRef(onCursorChange);
+  onCursorRef.current = onCursorChange;
+  const ditherModeRef = useRef<DitherMode>(defaultDitherMode);
+  ditherModeRef.current = defaultDitherMode;
+
+  const resolvedTitleSet = useMemo(() => {
+    const s = new Set<string>();
+    for (const n of allNotes) {
+      s.add(n.title.toLowerCase());
+      s.add(n.path.replace(/\.(md|docx)$/i, '').toLowerCase());
+      const base = n.path.split('/').pop()?.replace(/\.(md|docx)$/i, '').toLowerCase();
+      if (base) s.add(base);
+    }
+    return s;
+  }, [allNotes]);
+  const resolvedTitlesRef = useRef(resolvedTitleSet);
+  resolvedTitlesRef.current = resolvedTitleSet;
+
+  useEffect(() => {
+    setTitleDraft(note.title);
+  }, [note.path, note.title]);
+
+  const filteredSlashItems = useMemo(() => {
+    if (!popup || popup.kind !== 'slash') return [];
+    const q = popup.query.toLowerCase();
+    return SLASH_COMMANDS.filter((c) => !q || c.label.toLowerCase().includes(q) || c.id.includes(q));
+  }, [popup]);
+
+  const filteredWikiItems = useMemo(() => {
+    if (!popup || popup.kind !== 'wiki') return [];
+    const q = popup.query.toLowerCase();
+    return allNotes
+      .filter((n) => !q || n.title.toLowerCase().includes(q) || n.path.toLowerCase().includes(q))
+      .slice(0, 12);
+  }, [popup, allNotes]);
+
+  const applySlashSelection = async (item: SlashItem) => {
+    const view = viewRef.current;
+    const p = popupRef.current;
+    if (!view || !p) return;
+    setPopup(null);
+
+    if (item.insert === 'OPEN_TABLE_BUILDER') {
+      view.dispatch({ changes: { from: p.from, to: p.to, insert: '' } });
+      setTableModalOpen(true);
+      return;
+    }
+
+    if (item.insert === 'PICK_IMAGE') {
+      try {
+        const picked = await window.nt01.vault.pickImageAsset();
+        if (picked && viewRef.current) {
+          viewRef.current.dispatch({
+            changes: { from: p.from, to: p.to, insert: `![image](${picked.relativePath})\n` },
+          });
+        } else if (viewRef.current) {
+          viewRef.current.dispatch({ changes: { from: p.from, to: p.to, insert: '' } });
+        }
+        viewRef.current?.focus();
+      } catch (err) {
+        console.error('Pick image failed:', err);
+      }
+      return;
+    }
+
+    let textToInsert = item.insert;
+    if (item.insert === 'DATE_NOW') {
+      textToInsert = new Date().toISOString().slice(0, 10);
+    } else if (item.insert === 'TIME_NOW') {
+      textToInsert = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    }
+
+    view.dispatch({
+      changes: { from: p.from, to: p.to, insert: textToInsert },
+      selection: { anchor: p.from + textToInsert.length },
+    });
+    view.focus();
+  };
+
+  const applyWikiSelection = (title: string) => {
+    const view = viewRef.current;
+    const p = popupRef.current;
+    if (!view || !p) return;
+    setPopup(null);
+    const inserted = `[[${title}]]`;
+    view.dispatch({
+      changes: { from: p.from, to: p.to, insert: inserted },
+      selection: { anchor: p.from + inserted.length },
+    });
+    view.focus();
+  };
+
+  useEffect(() => {
+    if (!hostRef.current) return;
+
+    const extensions = [
+      history(),
+      search({ top: false }),
+      markdown(),
+      EditorView.lineWrapping,
+      keymap.of([
+        {
+          key: 'ArrowDown',
+          run: () => {
+            if (!popupRef.current) return false;
+            setPopup((prev) => (prev ? { ...prev, selectedIdx: prev.selectedIdx + 1 } : null));
+            return true;
+          },
+        },
+        {
+          key: 'ArrowUp',
+          run: () => {
+            if (!popupRef.current) return false;
+            setPopup((prev) => (prev ? { ...prev, selectedIdx: Math.max(0, prev.selectedIdx - 1) } : null));
+            return true;
+          },
+        },
+        {
+          key: 'Escape',
+          run: () => {
+            if (!popupRef.current) return false;
+            setPopup(null);
+            return true;
+          },
+        },
+        indentWithTab,
+        ...searchKeymap,
+        ...defaultKeymap,
+        ...historyKeymap,
+      ]),
+      EditorView.updateListener.of((update) => {
+        const pos = update.state.selection.main.head;
+        const line = update.state.doc.lineAt(pos);
+        onCursorRef.current(line.number, pos - line.from + 1);
+
+        if (update.docChanged) {
+          onChangeRef.current(update.state.doc.toString());
+        }
+
+        if (update.docChanged || update.selectionSet) {
+          const beforeCursor = line.text.slice(0, pos - line.from);
+          const wikiMatch = /\[\[([^\]\n]*)$/.exec(beforeCursor);
+          const slashMatch = /(?:^|\s)\/([a-zA-Z0-9_-]*)$/.exec(beforeCursor);
+          const coords = update.view.coordsAtPos(pos);
+
+          if (wikiMatch && coords) {
+            const from = pos - wikiMatch[0].length;
+            setPopup({
+              kind: 'wiki',
+              from,
+              to: pos,
+              query: wikiMatch[1],
+              x: Math.min(coords.left, window.innerWidth - 280),
+              y: Math.min(coords.bottom + 4, window.innerHeight - 250),
+              selectedIdx: 0,
+            });
+          } else if (slashMatch && coords) {
+            const slashLen = slashMatch[1].length + 1;
+            const from = pos - slashLen;
+            setPopup({
+              kind: 'slash',
+              from,
+              to: pos,
+              query: slashMatch[1],
+              x: Math.min(coords.left, window.innerWidth - 280),
+              y: Math.min(coords.bottom + 4, window.innerHeight - 250),
+              selectedIdx: 0,
+            });
+          } else if (popupRef.current) {
+            setPopup(null);
+          }
+        }
+      }),
+      EditorView.domEventHandlers({
+        keydown: (e) => {
+          const p = popupRef.current;
+          if (p && e.key === 'Enter') {
+            e.preventDefault();
+            if (p.kind === 'slash') {
+              const q = p.query.toLowerCase();
+              const list = SLASH_COMMANDS.filter((c) => !q || c.label.toLowerCase().includes(q) || c.id.includes(q));
+              const chosen = list[p.selectedIdx % Math.max(1, list.length)];
+              if (chosen) void applySlashSelection(chosen);
+            } else {
+              const q = p.query.toLowerCase();
+              const list = allNotes.filter(
+                (n) => !q || n.title.toLowerCase().includes(q) || n.path.toLowerCase().includes(q)
+              );
+              const chosen = list[p.selectedIdx % Math.max(1, list.length)];
+              if (chosen) applyWikiSelection(chosen.title);
+              else if (p.query.trim()) applyWikiSelection(p.query.trim());
+            }
+            return true;
+          }
+          return false;
+        },
+        paste: (e, view) => {
+          const items = e.clipboardData?.items;
+          if (!items) return false;
+          for (const item of Array.from(items)) {
+            if (item.type.startsWith('image/')) {
+              e.preventDefault();
+              const file = item.getAsFile();
+              if (!file) return true;
+              const reader = new FileReader();
+              reader.onload = async () => {
+                try {
+                  const res = String(reader.result || '');
+                  const base64 = res.split(',')[1];
+                  if (!base64) return;
+                  const saved = await window.nt01.vault.saveAssetFromBuffer(file.name || 'paste.png', base64);
+                  if (!viewRef.current) return;
+                  const pos = viewRef.current.state.selection.main.head;
+                  viewRef.current.dispatch({
+                    changes: { from: pos, to: pos, insert: `\n![pasted-image](${saved.relativePath})\n` },
+                  });
+                } catch (err) {
+                  console.error('Paste image failed:', err);
+                }
+              };
+              reader.readAsDataURL(file);
+              return true;
+            }
+          }
+          return false;
+        },
+      }),
+    ];
+
+    if (editorMode === 'live') {
+      extensions.push(createBlockWidgetsField(ditherModeRef));
+      extensions.push(createLivePreviewPlugin(resolvedTitlesRef, onOpenWikiRef));
+    }
+
+    const state = EditorState.create({
+      doc: note.content,
+      extensions,
+    });
+
+    const view = new EditorView({
+      state,
+      parent: hostRef.current,
+    });
+
+    viewRef.current = view;
+
+    return () => {
+      view.destroy();
+      viewRef.current = null;
+    };
+  }, [note.path, editorMode, defaultDitherMode]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    const current = view.state.doc.toString();
+    if (current !== note.content) {
+      view.dispatch({
+        changes: { from: 0, to: current.length, insert: note.content },
+      });
+    }
+  }, [note.content]);
+
+  useEffect(() => {
+    if (!jumpToLineRequest || !viewRef.current) return;
+    const view = viewRef.current;
+    const ln = Math.min(Math.max(1, jumpToLineRequest.line), view.state.doc.lines);
+    const lineInfo = view.state.doc.line(ln);
+    view.dispatch({
+      selection: { anchor: lineInfo.from },
+      effects: EditorView.scrollIntoView(lineInfo.from, { y: 'center' }),
+    });
+    view.focus();
+  }, [jumpToLineRequest]);
+
+  const insertSnippet = (before: string, after = '') => {
+    const view = viewRef.current;
+    if (!view) return;
+    const { from, to } = view.state.selection.main;
+    const selected = view.state.doc.sliceString(from, to);
+    const replacement = `${before}${selected}${after}`;
+    view.dispatch({
+      changes: { from, to, insert: replacement },
+      selection: { anchor: from + before.length + selected.length },
+    });
+    view.focus();
+  };
+
+  const insertLinePrefix = (prefix: string) => {
+    const view = viewRef.current;
+    if (!view) return;
+    const line = view.state.doc.lineAt(view.state.selection.main.head);
+    view.dispatch({
+      changes: { from: line.from, to: line.from, insert: prefix },
+    });
+    view.focus();
+  };
+
+  const handleInsertImage = async () => {
+    try {
+      const picked = await window.nt01.vault.pickImageAsset();
+      if (!picked || !viewRef.current) return;
+      const pos = viewRef.current.state.selection.main.head;
+      viewRef.current.dispatch({
+        changes: { from: pos, to: pos, insert: `\n![image](${picked.relativePath})\n` },
+      });
+      viewRef.current.focus();
+    } catch (err) {
+      console.error('Insert image error:', err);
+    }
+  };
+
+  const handleSetCover = async () => {
+    if (note.format === 'docx') return;
+    try {
+      const picked = await window.nt01.vault.pickImageAsset();
+      if (!picked || !viewRef.current) return;
+      const docText = viewRef.current.state.doc.toString();
+      const lines = docText.split(/\r?\n/);
+      let nextDoc: string;
+      if (lines[0]?.trim() === '---') {
+        const endIdx = lines.slice(1, 40).findIndex((l) => l.trim() === '---') + 1;
+        if (endIdx > 0) {
+          const fmLines = lines.slice(1, endIdx).filter((l) => !/^cover:/i.test(l.trim()));
+          fmLines.push(`cover: ${picked.relativePath}`);
+          nextDoc = ['---', ...fmLines, '---', ...lines.slice(endIdx + 1)].join('\n');
+        } else {
+          nextDoc = `---\ncover: ${picked.relativePath}\n---\n\n${docText}`;
+        }
+      } else {
+        nextDoc = `---\ncover: ${picked.relativePath}\n---\n\n${docText}`;
+      }
+      viewRef.current.dispatch({
+        changes: { from: 0, to: docText.length, insert: nextDoc },
+      });
+    } catch (err) {
+      console.error('Set cover error:', err);
+    }
+  };
+
+  const handleTitleBlur = () => {
+    const trimmed = titleDraft.trim();
+    if (trimmed && trimmed !== note.title) {
+      void onRenameNote(trimmed);
+    } else {
+      setTitleDraft(note.title);
+    }
+  };
+
+  const readMins = Math.max(1, Math.ceil(note.wordCount / 200));
+
+  return (
+    <div className="editor-sheet">
+      <div className="note-header-area">
+        {note.cover && <HardwareImage src={note.cover} alt={note.title} defaultMode={defaultDitherMode} isCover />}
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          <input
+            className="note-title-input"
+            value={titleDraft}
+            onChange={(e) => setTitleDraft(e.target.value)}
+            onBlur={handleTitleBlur}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.currentTarget.blur();
+              }
+            }}
+            placeholder="UNTITLED NOTE"
+          />
+          {note.format === 'docx' && <span className="note-format-badge">.DOCX</span>}
+          {note.format === 'md' && (
+            <button
+              type="button"
+              className="hw-btn hw-btn--sm"
+              onClick={() => void handleSetCover()}
+              title="Set or replace cover image (supports RAW / BAYER / ATKINSON LCD dithering)"
+            >
+              <PixelIcon name="image" />
+              <span>{note.cover ? 'COVER' : '+COVER'}</span>
+            </button>
+          )}
+        </div>
+
+        <div className="note-meta-row">
+          <span>UPD {new Date(note.updatedAt).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })}</span>
+          <span>•</span>
+          <span>{note.wordCount} WORDS</span>
+          <span>•</span>
+          <span>{readMins} MIN READ</span>
+          {note.tags.length > 0 && <span>•</span>}
+          {note.tags.map((t) => (
+            <button key={t} type="button" className="note-tag-chip" onClick={() => onClickTag(t)}>
+              #{t}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="editor-format-bar">
+        <button type="button" className="fmt-btn" onClick={() => insertLinePrefix('# ')} title="Heading 1">
+          <PixelIcon name="heading" />
+          <span>H1</span>
+        </button>
+        <button type="button" className="fmt-btn" onClick={() => insertLinePrefix('## ')} title="Heading 2">
+          <span>H2</span>
+        </button>
+        <div className="fmt-sep" />
+        <button type="button" className="fmt-btn" onClick={() => insertSnippet('**', '**')} title="Bold">
+          <PixelIcon name="bold" />
+        </button>
+        <button type="button" className="fmt-btn" onClick={() => insertSnippet('*', '*')} title="Italic">
+          <PixelIcon name="italic" />
+        </button>
+        <button type="button" className="fmt-btn" onClick={() => insertSnippet('~~', '~~')} title="Strikethrough">
+          <PixelIcon name="strike" />
+        </button>
+        <button type="button" className="fmt-btn" onClick={() => insertSnippet('==', '==')} title="Highlight">
+          <PixelIcon name="highlight" />
+        </button>
+        <div className="fmt-sep" />
+        <button type="button" className="fmt-btn" onClick={() => insertLinePrefix('- ')} title="Bullet List">
+          <PixelIcon name="list-bullet" />
+        </button>
+        <button type="button" className="fmt-btn" onClick={() => insertLinePrefix('1. ')} title="Numbered List">
+          <PixelIcon name="list-num" />
+        </button>
+        <button type="button" className="fmt-btn" onClick={() => insertLinePrefix('- [ ] ')} title="Checklist">
+          <PixelIcon name="checklist" />
+          <span>CHK</span>
+        </button>
+        <div className="fmt-sep" />
+        <button type="button" className="fmt-btn" onClick={() => insertLinePrefix('> [!NOTE] ')} title="Callout Box">
+          <PixelIcon name="callout" />
+          <span>NOTE</span>
+        </button>
+        <button type="button" className="fmt-btn" onClick={() => insertSnippet('```ts\n', '\n```')} title="Code Block">
+          <PixelIcon name="code" />
+          <span>CODE</span>
+        </button>
+        <button type="button" className="fmt-btn" onClick={() => setTableModalOpen(true)} title="Visual Table Builder">
+          <PixelIcon name="table" />
+          <span>TBL</span>
+        </button>
+        <button type="button" className="fmt-btn" onClick={() => insertSnippet('\n---\n')} title="Divider">
+          <PixelIcon name="divider" />
+        </button>
+        <button type="button" className="fmt-btn" onClick={() => void handleInsertImage()} title="Insert Image">
+          <PixelIcon name="image" />
+          <span>IMG</span>
+        </button>
+        <button type="button" className="fmt-btn" onClick={() => insertSnippet('[[', ']]')} title="Insert Wiki-Link">
+          <PixelIcon name="link" />
+          <span>[[ ]]</span>
+        </button>
+      </div>
+
+      <div className="cm-host" ref={hostRef} />
+
+      <TableBuilderModal
+        open={tableModalOpen}
+        onClose={() => setTableModalOpen(false)}
+        onInsert={(mdTable) => insertSnippet(mdTable)}
+      />
+
+      {popup && (
+        <div className="editor-popup-menu" style={{ left: `${popup.x}px`, top: `${popup.y}px` }}>
+          <div className="editor-popup-inner">
+            <div className="editor-popup-header">
+              {popup.kind === 'slash' ? 'SLASH COMMAND // INSERT BLOCK' : 'WIKI-LINK // LINK TO NOTE'}
+            </div>
+
+            {popup.kind === 'slash' ? (
+              filteredSlashItems.length === 0 ? (
+                <div style={{ padding: '8px', fontSize: '10px', fontFamily: 'var(--font-chrome)' }}>NO MATCH</div>
+              ) : (
+                filteredSlashItems.map((item, i) => {
+                  const sel = i === popup.selectedIdx % filteredSlashItems.length;
+                  return (
+                    <div
+                      key={item.id}
+                      className={`editor-popup-item ${sel ? 'is-selected' : ''}`}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        void applySlashSelection(item);
+                      }}
+                    >
+                      <span>{item.label}</span>
+                      <span className="editor-popup-hint">{item.hint}</span>
+                    </div>
+                  );
+                })
+              )
+            ) : filteredWikiItems.length === 0 ? (
+              <div
+                className="editor-popup-item is-selected"
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  if (popup.query.trim()) applyWikiSelection(popup.query.trim());
+                }}
+              >
+                <span>+ Link new "{popup.query || 'Note'}"</span>
+                <span className="editor-popup-hint">NEW</span>
+              </div>
+            ) : (
+              filteredWikiItems.map((n, i) => {
+                const sel = i === popup.selectedIdx % filteredWikiItems.length;
+                return (
+                  <div
+                    key={n.path}
+                    className={`editor-popup-item ${sel ? 'is-selected' : ''}`}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      applyWikiSelection(n.title);
+                    }}
+                  >
+                    <span>{n.title}</span>
+                    <span className="editor-popup-hint">{n.folder || 'root'}</span>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
