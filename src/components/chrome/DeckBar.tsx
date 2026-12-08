@@ -9,12 +9,15 @@ interface DeckBarProps {
   focusMode: boolean;
   viewMode: 'editor' | 'graph';
   editorMode: 'live' | 'source';
+  grammarActive: boolean;
+  grammarIssueCount: number;
   syncStatus: SyncStatus;
   onToggleLeft: () => void;
   onToggleRight: () => void;
   onToggleFocus: () => void;
   onToggleGraph: () => void;
   onToggleEditorMode: () => void;
+  onToggleGrammar: () => void;
   onOpenPalette: () => void;
   onOpenExport: () => void;
   onSyncNow: () => void;
@@ -28,12 +31,15 @@ export const DeckBar: React.FC<DeckBarProps> = ({
   focusMode,
   viewMode,
   editorMode,
+  grammarActive,
+  grammarIssueCount,
   syncStatus,
   onToggleLeft,
   onToggleRight,
   onToggleFocus,
   onToggleGraph,
   onToggleEditorMode,
+  onToggleGrammar,
   onOpenPalette,
   onOpenExport,
   onSyncNow,
@@ -101,6 +107,16 @@ export const DeckBar: React.FC<DeckBarProps> = ({
             >
               <PixelIcon name="eye" />
               <span>{editorMode === 'live' ? 'LIVE' : 'SRC'}</span>
+            </button>
+
+            <button
+              type="button"
+              className={`hw-btn ${grammarActive ? 'is-active' : ''}`}
+              onClick={onToggleGrammar}
+              title="Offline English Grammar & IELTS Writing Coach (Ctrl+Shift+G)"
+            >
+              <span className={`hw-led ${grammarActive ? (grammarIssueCount > 0 ? 'hw-led--on' : 'hw-led--lcd-ok') : ''}`} />
+              <span>IELTS</span>
             </button>
 
             <button

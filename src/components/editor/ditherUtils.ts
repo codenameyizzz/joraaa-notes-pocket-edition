@@ -6,16 +6,16 @@ export type ImageAlign = 'left' | 'center' | 'right' | 'full';
 
 export interface ImageAttrs {
   alt: string;
-  widthPct: number; // 20..100
+  widthPct: number | null; // null = crisp natural 1:1 width (up to 100%); number = explicit 20..100%
   align: ImageAlign;
   mode?: DitherMode;
 }
 
-// Parse extended Markdown alt syntax: "Caption|w=60%|align=center|mode=atkinson"
+// Parse extended Markdown alt syntax: "Caption|w=60%|align=center|mode=raw"
 export function parseImageAltMeta(rawAlt: string): ImageAttrs {
   const parts = rawAlt.split('|');
   const alt = (parts[0] || '').trim();
-  let widthPct = 75;
+  let widthPct: number | null = null;
   let align: ImageAlign = 'left';
   let mode: DitherMode | undefined;
 
@@ -47,7 +47,7 @@ export function parseImageAltMeta(rawAlt: string): ImageAttrs {
 
 export function serializeImageAltMeta(attrs: ImageAttrs): string {
   const tokens: string[] = [attrs.alt.replace(/\|/g, '').trim() || 'image'];
-  tokens.push(`w=${Math.round(attrs.widthPct)}%`);
+  if (attrs.widthPct !== null) tokens.push(`w=${Math.round(attrs.widthPct)}%`);
   tokens.push(`align=${attrs.align}`);
   if (attrs.mode) tokens.push(`mode=${attrs.mode}`);
   return tokens.join('|');
@@ -196,7 +196,7 @@ export function createHardwareImageDom(opts: HardwareImageDomOptions): HTMLEleme
 
   const frame = document.createElement('div');
   frame.className = 'hw-image-frame hw-image-frame--inline';
-  frame.style.width = `${state.align === 'full' ? 100 : state.widthPct}%`;
+  frame.style.width = state.align === 'full' ? '100%' : state.widthPct !== null ? `${state.widthPct}%` : 'fit-content';
   frame.title = 'Click image to adjust size, alignment, and RAW / BAYER / ATKINSON LCD mode';
 
   const bar = document.createElement('div');
@@ -268,15 +268,20 @@ export function createHardwareImageDom(opts: HardwareImageDomOptions): HTMLEleme
   const applyVisualState = () => {
     const activeMode = state.mode ?? opts.defaultMode;
     outer.className = `hw-image-outer hw-image-align--${state.align}`;
-    frame.style.width = `${state.align === 'full' ? 100 : state.widthPct}%`;
-    sizeLabel.textContent = `${Math.round(state.align === 'full' ? 100 : state.widthPct)}% // ${state.align.toUpperCase()}`;
+    frame.style.width =
+      state.align === 'full' ? '100%' : state.widthPct !== null ? `${state.widthPct}%` : 'fit-content';
+    const pctLabel =
+      state.align === 'full' ? '100%' : state.widthPct !== null ? `${Math.round(state.widthPct)}%` : 'AUTO';
+    sizeLabel.textContent = `${pctLabel} // ${state.align.toUpperCase()}`;
 
     (['raw', 'bayer', 'atkinson'] as DitherMode[]).forEach((m) => {
       modeButtons[m].className = `hw-image-mode-btn ${activeMode === m ? 'is-active' : ''}`;
     });
 
     sizePresets.forEach((p) => {
-      sizeButtons[p].className = `hw-image-mode-btn ${Math.round(state.widthPct) === p ? 'is-active' : ''}`;
+      sizeButtons[p].className = `hw-image-mode-btn ${
+        state.widthPct !== null && Math.round(state.widthPct) === p ? 'is-active' : ''
+      }`;
     });
 
     alignValues.forEach((a) => {
@@ -327,7 +332,8 @@ export function createHardwareImageDom(opts: HardwareImageDomOptions): HTMLEleme
     e.preventDefault();
     e.stopPropagation();
     if (state.align === 'full') state.align = 'center';
-    state.widthPct = Math.max(20, Math.round(state.widthPct - 5));
+    const cur = state.widthPct ?? 75;
+    state.widthPct = Math.max(20, Math.round(cur - 5));
     applyVisualState();
     commitChange();
   };
@@ -360,7 +366,8 @@ export function createHardwareImageDom(opts: HardwareImageDomOptions): HTMLEleme
   incBtn.onclick = (e) => {
     e.preventDefault();
     e.stopPropagation();
-    state.widthPct = Math.min(100, Math.round(state.widthPct + 5));
+    const cur = state.widthPct ?? 75;
+    state.widthPct = Math.min(100, Math.round(cur + 5));
     applyVisualState();
     commitChange();
   };
@@ -390,7 +397,13 @@ export function createHardwareImageDom(opts: HardwareImageDomOptions): HTMLEleme
     e.stopPropagation();
     const startX = e.clientX;
     const outerWidth = Math.max(200, outer.getBoundingClientRect().width);
-    const startPct = state.align === 'full' ? 100 : state.widthPct;
+    const frameWidth = frame.getBoundingClientRect().width;
+    const startPct =
+      state.align === 'full'
+        ? 100
+        : state.widthPct !== null
+          ? state.widthPct
+          : Math.round((frameWidth / outerWidth) * 100);
     if (state.align === 'full') state.align = 'left';
 
     const onMove = (ev: MouseEvent) => {

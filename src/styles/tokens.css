@@ -47,7 +47,7 @@
   --deckbar-height: 36px;
   --statusbar-height: 28px;
   --sidebar-width: 244px;
-  --inspector-width: 244px;
+  --inspector-width: 268px;
 }
 
 :root[data-editor-font='bitmap'] {
@@ -74,7 +74,6 @@ body,
   font-family: var(--font-chrome);
   font-size: 10px;
   -webkit-font-smoothing: none;
-  image-rendering: pixelated;
   user-select: none;
 }
 

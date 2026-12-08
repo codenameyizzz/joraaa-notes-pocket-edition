@@ -1,6 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AppPreferences,
+  EnglishDialect,
+  GrammarCheckResult,
+  GrammarIssue,
+  GrammarMode,
   GraphNodeData,
   NoteDocument,
   NoteFileFormat,
@@ -13,7 +17,7 @@ import { TopBezel } from './components/chrome/TopBezel';
 import { DeckBar } from './components/chrome/DeckBar';
 import { BottomLcdStrip } from './components/chrome/BottomLcdStrip';
 import { LeftSidebar } from './components/sidebar/LeftSidebar';
-import { RightInspector } from './components/inspector/RightInspector';
+import { InspectorTab, RightInspector } from './components/inspector/RightInspector';
 import { HybridEditor } from './components/editor/HybridEditor';
 import { PixelGraphCanvas } from './components/graph/PixelGraphCanvas';
 import { CommandPaletteLcd, PaletteCommand } from './components/modals/CommandPaletteLcd';
@@ -44,7 +48,7 @@ const DEFAULT_SYNC_CONFIG: SyncConfig = {
 
 const DEFAULT_PREFS: AppPreferences = {
   editorFont: 'mono',
-  defaultDitherMode: 'atkinson',
+  defaultDitherMode: 'raw',
   autoSyncMinutes: 5,
 };
 
@@ -70,7 +74,23 @@ export const App: React.FC = () => {
   const [saveState, setSaveState] = useState<'SAVED' | 'SAVING' | 'MODIFIED'>('SAVED');
   const [jumpToLineRequest, setJumpToLineRequest] = useState<{ line: number; seq: number } | null>(null);
 
+  // Offline English Grammar & IELTS Writing Coach state
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('links');
+  const [grammarMode, setGrammarMode] = useState<GrammarMode>('off');
+  const [dialect, setDialect] = useState<EnglishDialect>('uk');
+  const [grammarResult, setGrammarResult] = useState<GrammarCheckResult | null>(null);
+  const [grammarBusy, setGrammarBusy] = useState(false);
+  const [selectRangeRequest, setSelectRangeRequest] = useState<{ from: number; to: number; seq: number } | null>(null);
+  const [applyFixRequest, setApplyFixRequest] = useState<{
+    from: number;
+    to: number;
+    replacement: string;
+    seq: number;
+  } | null>(null);
+
   const saveTimerRef = useRef<number | null>(null);
+  const grammarTimerRef = useRef<number | null>(null);
+  const liveTextRef = useRef<string>('');
   const pendingContentRef = useRef<{ path: string; content: string } | null>(null);
   const editSeqRef = useRef(0);
   const activePathRef = useRef<string | null>(null);
@@ -84,6 +104,10 @@ export const App: React.FC = () => {
     if (saveTimerRef.current) {
       window.clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
+    }
+    if (grammarTimerRef.current) {
+      window.clearTimeout(grammarTimerRef.current);
+      grammarTimerRef.current = null;
     }
     pendingContentRef.current = null;
   }, []);
@@ -125,19 +149,58 @@ export const App: React.FC = () => {
     }
   }, []);
 
+  const runGrammarCheck = useCallback(
+    async (
+      textOverride?: string,
+      modeOverride?: GrammarMode,
+      dialectOverride?: EnglishDialect,
+      expectedPath?: string | null
+    ) => {
+      const m = modeOverride ?? grammarMode;
+      const d = dialectOverride ?? dialect;
+      const txt = textOverride ?? liveTextRef.current;
+      const targetPath = expectedPath ?? activePathRef.current;
+      if (m === 'off' || !txt.trim()) {
+        setGrammarResult(null);
+        return;
+      }
+      setGrammarBusy(true);
+      try {
+        const res = await window.nt01.grammar.check(txt, d, m);
+        // Never apply stale grammar offsets from a previous note onto the newly opened note!
+        if (targetPath && activePathRef.current !== targetPath) return;
+        setGrammarResult(res);
+      } catch (err) {
+        console.error('Grammar check error:', err);
+      } finally {
+        setGrammarBusy(false);
+      }
+    },
+    [grammarMode, dialect]
+  );
+
   const openNote = useCallback(
     async (relPath: string) => {
+      if (grammarTimerRef.current) {
+        window.clearTimeout(grammarTimerRef.current);
+        grammarTimerRef.current = null;
+      }
       await flushPendingSave();
       try {
         const doc = await window.nt01.vault.readNote(relPath);
+        liveTextRef.current = doc.content;
+        setGrammarResult(null);
         setActiveNote(doc);
         setViewMode('editor');
         setSaveState('SAVED');
+        if (grammarMode !== 'off') {
+          void runGrammarCheck(doc.content, grammarMode, dialect, doc.path);
+        }
       } catch (err) {
         console.error('Failed to open note:', err);
       }
     },
-    [flushPendingSave]
+    [flushPendingSave, grammarMode, dialect, runGrammarCheck]
   );
 
   useEffect(() => {
@@ -204,6 +267,7 @@ export const App: React.FC = () => {
       const targetPath = activePathRef.current;
       if (!targetPath) return;
 
+      liveTextRef.current = nextContent;
       editSeqRef.current += 1;
       pendingContentRef.current = { path: targetPath, content: nextContent };
       setSaveState('MODIFIED');
@@ -213,8 +277,15 @@ export const App: React.FC = () => {
       saveTimerRef.current = window.setTimeout(() => {
         void flushPendingSave();
       }, delay);
+
+      if (grammarMode !== 'off') {
+        if (grammarTimerRef.current) window.clearTimeout(grammarTimerRef.current);
+        grammarTimerRef.current = window.setTimeout(() => {
+          void runGrammarCheck(nextContent, grammarMode, dialect, targetPath);
+        }, 650);
+      }
     },
-    [flushPendingSave]
+    [flushPendingSave, grammarMode, dialect, runGrammarCheck]
   );
 
   const handleCreateNote = useCallback(
@@ -359,6 +430,14 @@ export const App: React.FC = () => {
       } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'f') {
         e.preventDefault();
         setFocusMode((v) => !v);
+      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'g') {
+        e.preventDefault();
+        setFocusMode(false);
+        setRightOpen(true);
+        setInspectorTab('grammar');
+        const nextMode = grammarMode === 'off' ? 'ielts_t2' : 'off';
+        setGrammarMode(nextMode);
+        void runGrammarCheck(liveTextRef.current, nextMode, dialect);
       } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'g') {
         e.preventDefault();
         setViewMode((m) => (m === 'graph' ? 'editor' : 'graph'));
@@ -375,7 +454,7 @@ export const App: React.FC = () => {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleCreateNote, handleSyncNow, flushPendingSave]);
+  }, [handleCreateNote, handleSyncNow, flushPendingSave, grammarMode, dialect, runGrammarCheck]);
 
   const paletteCommands: PaletteCommand[] = useMemo(
     () => [
@@ -397,6 +476,22 @@ export const App: React.FC = () => {
         shortcut: 'CTRL+SHIFT+E',
         run: () => {
           if (activePathRef.current) setExportOpen(true);
+        },
+      },
+      {
+        id: 'toggle-ielts',
+        label:
+          grammarMode === 'off'
+            ? 'Enable Offline IELTS / English Grammar Checker (Task 2)'
+            : 'Disable English Grammar Checker',
+        shortcut: 'CTRL+SHIFT+G',
+        run: () => {
+          setFocusMode(false);
+          setRightOpen(true);
+          setInspectorTab('grammar');
+          const nextMode: GrammarMode = grammarMode === 'off' ? 'ielts_t2' : 'off';
+          setGrammarMode(nextMode);
+          void runGrammarCheck(liveTextRef.current, nextMode, dialect);
         },
       },
       {
@@ -471,6 +566,8 @@ export const App: React.FC = () => {
           focusMode={focusMode}
           viewMode={viewMode}
           editorMode={editorMode}
+          grammarActive={grammarMode !== 'off'}
+          grammarIssueCount={grammarResult?.counts.total ?? 0}
           syncStatus={syncStatus}
           onToggleLeft={() => {
             if (focusMode) setFocusMode(false);
@@ -483,6 +580,17 @@ export const App: React.FC = () => {
           onToggleFocus={() => setFocusMode((v) => !v)}
           onToggleGraph={() => setViewMode((m) => (m === 'graph' ? 'editor' : 'graph'))}
           onToggleEditorMode={() => setEditorMode((m) => (m === 'live' ? 'source' : 'live'))}
+          onToggleGrammar={() => {
+            setFocusMode(false);
+            setRightOpen(true);
+            setInspectorTab('grammar');
+            if (grammarMode === 'off') {
+              setGrammarMode('ielts_t2');
+              void runGrammarCheck(liveTextRef.current, 'ielts_t2', dialect);
+            } else {
+              void runGrammarCheck(liveTextRef.current, grammarMode, dialect);
+            }
+          }}
           onOpenPalette={() => setPaletteOpen(true)}
           onOpenExport={() => setExportOpen(true)}
           onSyncNow={() => void handleSyncNow()}
@@ -524,7 +632,10 @@ export const App: React.FC = () => {
                 allNotes={snapshot.notes}
                 editorMode={editorMode}
                 defaultDitherMode={prefs.defaultDitherMode}
+                grammarIssues={grammarMode === 'off' ? [] : (grammarResult?.issues ?? [])}
                 jumpToLineRequest={jumpToLineRequest}
+                selectRangeRequest={selectRangeRequest}
+                applyFixRequest={applyFixRequest}
                 onChangeContent={handleContentChange}
                 onRenameNote={(newTitle) => handleRenameItem(activeNote.path, newTitle)}
                 onOpenWikiLink={(t) => void handleOpenWikiLink(t)}
@@ -576,6 +687,37 @@ export const App: React.FC = () => {
           {!focusMode && rightOpen && (
             <RightInspector
               note={activeNote}
+              activeTab={inspectorTab}
+              onChangeTab={setInspectorTab}
+              grammarMode={grammarMode}
+              dialect={dialect}
+              grammarResult={grammarResult}
+              grammarBusy={grammarBusy}
+              onChangeGrammarMode={(m) => {
+                setGrammarMode(m);
+                void runGrammarCheck(liveTextRef.current, m, dialect);
+              }}
+              onChangeDialect={(d) => {
+                setDialect(d);
+                void runGrammarCheck(liveTextRef.current, grammarMode, d);
+              }}
+              onRunGrammarCheck={() => void runGrammarCheck()}
+              onApplyGrammarFix={(iss: GrammarIssue, replacement: string) => {
+                setApplyFixRequest((prev) => ({
+                  from: iss.from,
+                  to: iss.to,
+                  replacement,
+                  seq: (prev?.seq ?? 0) + 1,
+                }));
+              }}
+              onFocusGrammarIssue={(iss: GrammarIssue) => {
+                setViewMode('editor');
+                setSelectRangeRequest((prev) => ({
+                  from: iss.from,
+                  to: iss.to,
+                  seq: (prev?.seq ?? 0) + 1,
+                }));
+              }}
               onOpenNote={(p) => void openNote(p)}
               onCreateAndOpenTarget={(t) => void handleCreateNote('', t, 'md')}
               onJumpToLine={(line) => {

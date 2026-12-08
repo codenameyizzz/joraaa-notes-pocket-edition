@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { EditorState, RangeSetBuilder, StateField } from '@codemirror/state';
+import { EditorState, RangeSetBuilder, StateEffect, StateField } from '@codemirror/state';
 import {
   Decoration,
   DecorationSet,
@@ -12,18 +12,59 @@ import {
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
 import { search, searchKeymap } from '@codemirror/search';
 import { markdown } from '@codemirror/lang-markdown';
-import { NoteDocument, NoteMeta } from '../../../shared/types';
+import { GrammarIssue, NoteDocument, NoteMeta } from '../../../shared/types';
 import { PixelIcon } from '../icons/PixelIcon';
 import { TableBuilderModal } from '../modals/TableBuilderModal';
 import { createHardwareImageDom, DitherMode, ImageAttrs, serializeImageAltMeta } from './ditherUtils';
 import { HardwareImage } from './HardwareImage';
+
+const setGrammarIssuesEffect = StateEffect.define<GrammarIssue[]>();
+
+const grammarUnderlineField = StateField.define<DecorationSet>({
+  create() {
+    return Decoration.none;
+  },
+  update(decos, tr) {
+    let next = decos.map(tr.changes);
+    for (const ef of tr.effects) {
+      if (ef.is(setGrammarIssuesEffect)) {
+        const builder = new RangeSetBuilder<Decoration>();
+        const docLen = tr.state.doc.length;
+        const sorted = [...ef.value]
+          .filter((i) => i.from >= 0 && i.to > i.from && i.to <= docLen)
+          .sort((a, b) => a.from - b.from || a.to - b.to);
+
+        let lastEnd = 0;
+        for (const iss of sorted) {
+          if (iss.from < lastEnd) continue;
+          const isAcad = iss.category === 'academic' || iss.category === 'style' || iss.category === 'structure';
+          builder.add(
+            iss.from,
+            iss.to,
+            Decoration.mark({
+              class: isAcad ? 'cm-grammar-academic' : 'cm-grammar-error',
+              attributes: { title: `${iss.ruleKind}: ${iss.message}` },
+            })
+          );
+          lastEnd = iss.to;
+        }
+        next = builder.finish();
+      }
+    }
+    return next;
+  },
+  provide: (f) => EditorView.decorations.from(f),
+});
 
 interface HybridEditorProps {
   note: NoteDocument;
   allNotes: NoteMeta[];
   editorMode: 'live' | 'source';
   defaultDitherMode: DitherMode;
+  grammarIssues: GrammarIssue[];
   jumpToLineRequest: { line: number; seq: number } | null;
+  selectRangeRequest: { from: number; to: number; seq: number } | null;
+  applyFixRequest: { from: number; to: number; replacement: string; seq: number } | null;
   onChangeContent: (content: string) => void;
   onRenameNote: (newTitle: string) => Promise<void>;
   onOpenWikiLink: (target: string) => void;
@@ -553,8 +594,8 @@ class VisualTableWidget extends WidgetType {
           commitToDoc(false);
         };
         edit.onblur = () => {
-        if (!state.isCommitting) queueMicrotask(() => commitToDoc(true));
-      };
+          if (!state.isCommitting) queueMicrotask(() => commitToDoc(true));
+        };
         attachCellKeyNav(edit, rIdx + 1, cIdx);
         rowCells.push(edit);
         td.appendChild(edit);
@@ -1019,7 +1060,10 @@ export const HybridEditor: React.FC<HybridEditorProps> = ({
   allNotes,
   editorMode,
   defaultDitherMode,
+  grammarIssues,
   jumpToLineRequest,
+  selectRangeRequest,
+  applyFixRequest,
   onChangeContent,
   onRenameNote,
   onOpenWikiLink,
@@ -1147,6 +1191,7 @@ export const HybridEditor: React.FC<HybridEditorProps> = ({
       history(),
       search({ top: false }),
       markdown(),
+      grammarUnderlineField,
       EditorView.lineWrapping,
       keymap.of([
         {
@@ -1365,6 +1410,42 @@ export const HybridEditor: React.FC<HybridEditorProps> = ({
       viewRef.current = null;
     };
   }, [note.path, editorMode]);
+
+  // Sync grammar/IELTS inline pixel underlines whenever check results update
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({ effects: setGrammarIssuesEffect.of(grammarIssues) });
+  }, [grammarIssues, note.path, editorMode]);
+
+  // Select & scroll to a flagged grammar span when user clicks an issue card
+  useEffect(() => {
+    if (!selectRangeRequest || !viewRef.current) return;
+    const view = viewRef.current;
+    const docLen = view.state.doc.length;
+    const from = Math.max(0, Math.min(selectRangeRequest.from, docLen));
+    const to = Math.max(from, Math.min(selectRangeRequest.to, docLen));
+    view.dispatch({
+      selection: { anchor: from, head: to },
+      effects: EditorView.scrollIntoView(from, { y: 'center' }),
+    });
+    view.focus();
+  }, [selectRangeRequest]);
+
+  // Apply 1-click grammar/IELTS suggestion cleanly at exact character span
+  useEffect(() => {
+    if (!applyFixRequest || !viewRef.current) return;
+    const view = viewRef.current;
+    const docLen = view.state.doc.length;
+    const from = Math.max(0, Math.min(applyFixRequest.from, docLen));
+    const to = Math.max(from, Math.min(applyFixRequest.to, docLen));
+    view.dispatch({
+      changes: { from, to, insert: applyFixRequest.replacement },
+      selection: { anchor: from + applyFixRequest.replacement.length },
+      effects: EditorView.scrollIntoView(from, { y: 'center' }),
+    });
+    view.focus();
+  }, [applyFixRequest]);
 
   useEffect(() => {
     if (!jumpToLineRequest || !viewRef.current) return;

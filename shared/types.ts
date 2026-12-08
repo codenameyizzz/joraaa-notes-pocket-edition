@@ -136,6 +136,55 @@ export interface ExportResult {
   error?: string;
 }
 
+export type GrammarMode = 'off' | 'general' | 'ielts_t1' | 'ielts_t2';
+export type EnglishDialect = 'uk' | 'us';
+export type GrammarIssueCategory = 'grammar' | 'spelling' | 'punctuation' | 'academic' | 'structure' | 'style';
+
+export interface GrammarIssue {
+  id: string;
+  from: number;
+  to: number;
+  line: number;
+  problemText: string;
+  category: GrammarIssueCategory;
+  ruleKind: string;
+  message: string;
+  suggestions: string[];
+  source: 'harper' | 'ielts';
+}
+
+export interface IeltsMetrics {
+  wordCount: number;
+  targetWords: number;
+  paragraphCount: number;
+  sentenceCount: number;
+  avgSentenceLength: number;
+  complexSentencePct: number;
+  lexicalDiversityPct: number;
+  academicLinkersCount: number;
+  academicLinkersUsed: string[];
+  repeatedWords: Array<{ word: string; count: number; synonyms: string[] }>;
+  trScore: number;
+  ccScore: number;
+  lrScore: number;
+  graScore: number;
+  estimatedBand: number;
+  coachingTips: string[];
+}
+
+export interface GrammarCheckResult {
+  issues: GrammarIssue[];
+  metrics: IeltsMetrics;
+  counts: {
+    total: number;
+    grammar: number;
+    spelling: number;
+    academic: number;
+    structure: number;
+  };
+  elapsedMs: number;
+}
+
 export interface Nt01Api {
   window: {
     getState: () => Promise<WindowState>;
@@ -172,6 +221,9 @@ export interface Nt01Api {
     toDocx: (relPath: string) => Promise<ExportResult>;
     toMarkdown: (relPath: string) => Promise<ExportResult>;
     toGoogleDocs: (relPath: string) => Promise<ExportResult>;
+  };
+  grammar: {
+    check: (text: string, dialect: EnglishDialect, mode: GrammarMode) => Promise<GrammarCheckResult>;
   };
   sync: {
     getConfig: () => Promise<SyncConfig>;

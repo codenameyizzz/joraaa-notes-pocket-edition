@@ -29,6 +29,13 @@ export async function buildElectron() {
       outfile: path.join(outDir, 'preload.cjs'),
     }),
   ]);
+
+  // Copy Harper Rust WASM binary into dist-electron so offline grammar engine works in dev & portable .exe
+  const wasmSrc = path.join(root, 'node_modules', 'harper.js', 'dist', 'harper_wasm_slim_bg.wasm');
+  const wasmDest = path.join(outDir, 'harper_wasm_slim_bg.wasm');
+  if (fs.existsSync(wasmSrc)) {
+    fs.copyFileSync(wasmSrc, wasmDest);
+  }
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'))) {

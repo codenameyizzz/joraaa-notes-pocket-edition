@@ -1,11 +1,20 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { app, BrowserWindow, dialog, ipcMain, protocol, shell } from 'electron';
-import { AppPreferences, ExportResult, NoteFileFormat, PdfTheme, WindowState } from '../shared/types';
+import {
+  AppPreferences,
+  EnglishDialect,
+  ExportResult,
+  GrammarMode,
+  NoteFileFormat,
+  PdfTheme,
+  WindowState,
+} from '../shared/types';
 import { VaultManager } from './vault/vaultManager';
 import { markdownToDocxBuffer } from './vault/docxCodec';
 import { renderMarkdownToPdfBuffer } from './vault/pdfExporter';
 import { GoogleDriveSyncEngine } from './sync/syncEngine';
+import { OfflineGrammarEngine } from './grammar/grammarEngine';
 
 // Prevent uncaught async/OS errors from killing the desktop process
 process.on('uncaughtException', (err) => {
@@ -33,7 +42,7 @@ interface PersistedSettings {
 
 const DEFAULT_PREFS: AppPreferences = {
   editorFont: 'mono',
-  defaultDitherMode: 'atkinson',
+  defaultDitherMode: 'raw',
   autoSyncMinutes: 5,
 };
 
@@ -52,6 +61,7 @@ protocol.registerSchemesAsPrivileged([
 let mainWindow: BrowserWindow | null = null;
 let vaultManager: VaultManager;
 let syncEngine: GoogleDriveSyncEngine;
+const grammarEngine = new OfflineGrammarEngine();
 let settings: PersistedSettings = { prefs: { ...DEFAULT_PREFS } };
 
 function getSettingsPath(): string {
@@ -331,6 +341,11 @@ function registerIpc() {
       return { success: false, error: err instanceof Error ? err.message : String(err) };
     }
   });
+
+  // Offline English Grammar & IELTS Writing Coach
+  ipcMain.handle('grammar:check', (_e, text: string, dialect: EnglishDialect, mode: GrammarMode) =>
+    grammarEngine.check(text, dialect, mode)
+  );
 
   // Google Drive Sync
   ipcMain.handle('sync:getConfig', () => syncEngine.getConfig());

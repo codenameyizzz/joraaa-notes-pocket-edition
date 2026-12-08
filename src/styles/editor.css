@@ -614,24 +614,36 @@
 }
 
 .hw-image-viewport--fluid {
-  max-height: 460px;
+  max-height: 680px;
 }
 
-.hw-image-viewport img,
+/* RAW images use smooth native Chromium high-quality resampling so photos & screenshots stay crystal-clear */
+.hw-image-viewport img {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-width: 100%;
+  max-height: 680px;
+  object-fit: contain;
+  image-rendering: auto;
+}
+
+/* Dithered 4-tone LCD canvases keep strict pixelated rendering */
 .hw-image-viewport canvas {
   display: block;
   width: 100%;
   height: auto;
   max-width: 100%;
-  max-height: 456px;
+  max-height: 680px;
   object-fit: contain;
   image-rendering: pixelated;
 }
 
 .hw-image-frame--cover .hw-image-viewport img,
 .hw-image-frame--cover .hw-image-viewport canvas {
-  width: auto;
-  max-height: 160px;
+  width: 100%;
+  height: 160px;
+  object-fit: cover;
 }
 
 .hw-image-resize-handle {
@@ -669,6 +681,85 @@
 .cm-fm-pill:hover {
   border-color: var(--shell-ink);
   color: var(--shell-ink);
+}
+
+/* Offline Grammar & IELTS Inline Pixel Underlines (strict 2px grid, zero blur/squiggles) */
+.cm-grammar-error {
+  border-bottom: 2px solid var(--accent);
+  background: rgba(224, 90, 43, 0.14);
+}
+
+.cm-grammar-academic {
+  border-bottom: 2px dashed var(--lcd-2);
+  background: rgba(197, 204, 168, 0.42);
+}
+
+/* IELTS Grammar Inspector Panel Cards */
+.ielts-score-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.ielts-score-cell {
+  background: var(--lcd-0);
+  border: 2px solid var(--lcd-2);
+  padding: 4px 2px;
+  text-align: center;
+  font-family: var(--font-chrome);
+  font-size: 10px;
+  color: var(--lcd-3);
+}
+
+.ielts-score-val {
+  font-size: 12px;
+  font-weight: 700;
+  margin-top: 2px;
+}
+
+.grammar-issue-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  margin-bottom: 6px;
+  background: var(--paper-bg);
+  border: 2px solid var(--shell-ink);
+  box-shadow: inset 4px 0 0 var(--accent);
+  cursor: pointer;
+}
+
+.grammar-issue-card.is-academic {
+  box-shadow: inset 4px 0 0 var(--lcd-2);
+}
+
+.grammar-issue-card:hover {
+  background: var(--shell-hi);
+}
+
+.grammar-sug-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 2px;
+}
+
+.grammar-sug-btn {
+  height: 20px;
+  padding: 0 6px;
+  background: var(--lcd-0);
+  color: var(--lcd-3);
+  border: 2px solid var(--shell-ink);
+  font-family: var(--font-editor);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.grammar-sug-btn:hover {
+  background: var(--accent);
+  color: var(--paper-bg);
 }
 
 /* Slash Command & Wiki-Link Floating Pixel Menu */

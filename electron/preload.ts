@@ -1,5 +1,15 @@
 import { contextBridge, ipcRenderer } from 'electron';
-import { AppPreferences, NoteFileFormat, Nt01Api, PdfTheme, SyncStatus, VaultIndexSnapshot, WindowState } from '../shared/types';
+import {
+  AppPreferences,
+  EnglishDialect,
+  GrammarMode,
+  NoteFileFormat,
+  Nt01Api,
+  PdfTheme,
+  SyncStatus,
+  VaultIndexSnapshot,
+  WindowState,
+} from '../shared/types';
 
 const api: Nt01Api = {
   window: {
@@ -42,6 +52,10 @@ const api: Nt01Api = {
     toDocx: (relPath: string) => ipcRenderer.invoke('export:toDocx', relPath),
     toMarkdown: (relPath: string) => ipcRenderer.invoke('export:toMarkdown', relPath),
     toGoogleDocs: (relPath: string) => ipcRenderer.invoke('export:toGoogleDocs', relPath),
+  },
+  grammar: {
+    check: (text: string, dialect: EnglishDialect, mode: GrammarMode) =>
+      ipcRenderer.invoke('grammar:check', text, dialect, mode),
   },
   sync: {
     getConfig: () => ipcRenderer.invoke('sync:getConfig'),
